@@ -845,7 +845,7 @@ impl AppView {
         .detach();
     }
 
-    fn submit_add(&mut self, cx: &mut Context<Self>) {
+    fn submit_add(&mut self, queue_only: bool, cx: &mut Context<Self>) {
         if self.video_info.is_some() {
             if self.video_download_active {
                 return;
@@ -940,7 +940,7 @@ impl AppView {
                     cx.notify();
                     return;
                 }
-                let paused = !self.settings.instant_start;
+                let paused = queue_only || !self.settings.instant_start;
                 let mut request =
                     AddRequest::new(self.add_form.url.clone(), self.add_form.folder.clone());
                 request.filename = (!self.add_form.filename.trim().is_empty())
@@ -1416,7 +1416,7 @@ impl AppView {
             .child(add)
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_queue_filters(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let counts = self.table.read(cx).delegate().model.counts();
         let selected = self.table.read(cx).delegate().model.category;
         let rows = [
@@ -1425,28 +1425,41 @@ impl AppView {
             (Category::Queued, t("queue_waiting"), counts.queued),
             (Category::Finished, t("finished"), counts.finished),
         ];
-        v_flex()
-            .w(px(162.))
-            .flex_shrink_0()
-            .h_full()
-            .p_3()
+        div()
+            .flex()
             .gap_1()
-            .border_r_1()
             .border_color(cx.theme().border)
-            .child(
-                div()
-                    .px_2()
+            .when(compact, |view| {
+                view.flex_wrap()
+                    .items_center()
+                    .w_full()
+                    .px_3()
                     .py_2()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(t("queue_views")),
-            )
+                    .border_b_1()
+            })
+            .when(!compact, |view| {
+                view.flex_col()
+                    .w(px(162.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .p_3()
+                    .border_r_1()
+            })
+            .when(!compact, |view| {
+                view.child(
+                    div()
+                        .px_2()
+                        .py_2()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t("queue_views")),
+                )
+            })
             .children(rows.into_iter().map(|(category, label, count)| {
                 let active = category == selected;
                 Button::new(category.key())
                     .ghost()
-                    .w_full()
-                    .justify_start()
+                    .when(!compact, |button| button.w_full().justify_start())
                     .label(format!("{label}   {count}"))
                     .accessibility_label(format!("{label}, {count}"))
                     .when(active, |button| button.primary())
@@ -1540,7 +1553,11 @@ impl AppView {
             .child(
                 Button::new("resume-task")
                     .ghost()
-                    .label(t("resume"))
+                    .label(if state == Some(TaskState::Failed) {
+                        t("detail_retry")
+                    } else {
+                        t("resume")
+                    })
                     .disabled(!matches!(
                         state,
                         Some(TaskState::Paused | TaskState::Failed)
@@ -1563,6 +1580,7 @@ impl AppView {
                 Button::new("download-details")
                     .ghost()
                     .label(t("details"))
+                    .disabled(selected.is_none())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.detail_expanded = !this.detail_expanded;
                         if this.detail_expanded {
@@ -1590,14 +1608,15 @@ impl AppView {
                         }
                     })),
             );
-        let detail_panel = self
-            .detail_expanded
-            .then(|| self.render_detail(detail, cx).into_any_element());
+        let detail_panel = if self.detail_expanded && detail.is_some() {
+            Some(self.render_detail(detail, cx).into_any_element())
+        } else {
+            None
+        };
         v_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .h_full()
             .p_3()
             .gap_2()
             .child(
@@ -1705,6 +1724,11 @@ impl AppView {
                         .into_any_element()
                 }
             }
+            DetailTab::Speed if self.samples.is_empty() => div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(t("detail_no_speed"))
+                .into_any_element(),
             DetailTab::Speed => {
                 let max = self.samples.iter().copied().max().unwrap_or(1).max(1);
                 h_flex()
@@ -1721,19 +1745,35 @@ impl AppView {
                     }))
                     .into_any_element()
             }
-            DetailTab::Info => {
-                let info = detail
-                    .map(|task| {
-                        format!(
-                            "{} · {} · {}",
-                            task.filename.unwrap_or(task.url),
-                            format_size(task.size.unwrap_or(0)),
-                            task.dest_dir
-                        )
-                    })
-                    .unwrap_or_else(|| t("select_download").into());
-                div().text_sm().child(info).into_any_element()
-            }
+            DetailTab::Info => match detail {
+                Some(task) => {
+                    let transferred = match task.size {
+                        Some(total) => {
+                            format!("{} / {}", format_size(task.done), format_size(total))
+                        }
+                        None => format_size(task.done),
+                    };
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1()
+                        .child(detail_line(t("detail_transferred"), transferred, cx))
+                        .child(detail_line(t("folder"), task.dest_dir, cx))
+                        .when_some(task.error, |view, message| {
+                            view.child(div().text_xs().text_color(cx.theme().danger).child(message))
+                        })
+                        .into_any_element()
+                }
+                None => div()
+                    .text_sm()
+                    .child(t("select_download"))
+                    .into_any_element(),
+            },
+            DetailTab::Log if self.logs.is_empty() => div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(t("detail_no_log"))
+                .into_any_element(),
             DetailTab::Log => v_flex()
                 .max_h(px(84.))
                 .children(
@@ -1816,7 +1856,16 @@ impl AppView {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().px_3().py_2().child(content))
+            .child(
+                div()
+                    .id("transfer-details-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_3()
+                    .py_2()
+                    .child(content),
+            )
     }
 
     fn render_add(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1838,13 +1887,10 @@ impl AppView {
             } => t("extension_confirmation"),
             _ => "",
         };
-        v_flex()
-            .flex_1()
-            .h_full()
-            .max_w(px(760.))
-            .p_6()
-            .gap_4()
-            .child(div().text_xl().child(t("add")))
+        let fields = v_flex()
+            .w_full()
+            .gap_3()
+            .child(section_label(t("add_link_section"), cx))
             .when_some(self.add_form.extension_source.clone(), |view, source| {
                 view.child(
                     div()
@@ -1865,6 +1911,7 @@ impl AppView {
                             .on_click(cx.listener(|this, _, _, cx| this.probe_add_url(cx))),
                     ),
             ))
+            .child(section_label(t("add_destination_section"), cx))
             .child(form_field(
                 t("filename"),
                 Input::new(&self.add_filename)
@@ -1890,30 +1937,45 @@ impl AppView {
                             })),
                     ),
             ))
-            .child(form_field(
-                t("connections"),
-                Input::new(&self.add_connections)
-                    .w(px(160.))
-                    .aria_label(t("connections")),
-            ))
-            .child(form_field(
-                t("size"),
-                div().child(
-                    self.add_form
-                        .size
-                        .map(format_size)
-                        .unwrap_or_else(|| t("checking_size").into()),
-                ),
-            ))
-            .child(form_field(
-                t("resume_support"),
-                div().child(
-                    self.add_form
-                        .resume_supported
-                        .map(|v| if v { t("supported") } else { t("unsupported") })
-                        .unwrap_or(t("check_link")),
-                ),
-            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div().w(px(138.)).child(form_field(
+                            t("connections"),
+                            Input::new(&self.add_connections)
+                                .w_full()
+                                .aria_label(t("connections")),
+                        )),
+                    )
+                    .child(compact_readout(
+                        t("size"),
+                        self.add_form
+                            .size
+                            .map(format_size)
+                            .unwrap_or_else(|| t("checking_size").into()),
+                        cx,
+                    ))
+                    .child(compact_readout(
+                        t("resume_support"),
+                        self.add_form
+                            .resume_supported
+                            .map(|value| {
+                                if value {
+                                    t("supported")
+                                } else {
+                                    t("unsupported")
+                                }
+                            })
+                            .unwrap_or(t("checking_size"))
+                            .into(),
+                        cx,
+                    )),
+            )
+            .child(section_label(t("add_media_section"), cx))
             .child(form_field(
                 t("quality"),
                 v_flex()
@@ -2019,9 +2081,21 @@ impl AppView {
                             })
                     })
                     .when(self.video_info.is_none(), |view| {
-                        view.child(div().child(t("quality_placeholder")))
+                        view.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(t("quality_placeholder")),
+                        )
                     }),
-            ))
+            ));
+        let actions = v_flex()
+            .w_full()
+            .gap_2()
+            .p_3()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
             .when(!warning.is_empty(), |view| {
                 view.child(
                     div()
@@ -2037,6 +2111,8 @@ impl AppView {
             })
             .child(
                 h_flex()
+                    .w_full()
+                    .flex_wrap()
                     .gap_2()
                     .justify_end()
                     .child(
@@ -2047,15 +2123,24 @@ impl AppView {
                                 this.switch_screen(Screen::Downloads, cx)
                             })),
                     )
-                    .child(
-                        Button::new("add-later")
-                            .ghost()
-                            .label(t("add_later"))
-                            .disabled(self.video_info.is_some() || self.video_download_active)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.instant_start = false;
-                                this.submit_add(cx);
-                            })),
+                    .when(
+                        self.settings.instant_start
+                            && self.video_info.is_none()
+                            && !self.video_download_active,
+                        |row| {
+                            row.child(
+                                Button::new("add-later")
+                                    .ghost()
+                                    .label(if self.show_add_warning {
+                                        t("confirm_and_queue")
+                                    } else {
+                                        t("add_later")
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.submit_add(true, cx)),
+                                    ),
+                            )
+                        },
                     )
                     .child(
                         Button::new("add-start")
@@ -2066,12 +2151,69 @@ impl AppView {
                             } else if self.video_info.is_some() {
                                 t("video_download")
                             } else if self.show_add_warning {
-                                t("confirm_and_start")
-                            } else {
+                                if self.settings.instant_start {
+                                    t("confirm_and_start")
+                                } else {
+                                    t("confirm_and_queue")
+                                }
+                            } else if self.settings.instant_start {
                                 t("start")
+                            } else {
+                                t("add_later")
                             })
-                            .on_click(cx.listener(|this, _, _, cx| this.submit_add(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_add(false, cx))),
                     ),
+            );
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .items_center()
+            .px_3()
+            .py_2()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .max_w(px(790.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap_1()
+                            .px_4()
+                            .py_3()
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(t("add")),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(t("add_intro")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("add-download-form-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .p_4()
+                            .child(fields),
+                    )
+                    .child(actions),
             )
     }
 
@@ -2091,8 +2233,9 @@ impl AppView {
             };
         v_flex()
             .flex_1()
-            .h_full()
-            .p_6()
+            .w_full()
+            .max_w(px(850.))
+            .p_4()
             .gap_3()
             .child(div().text_xl().child(t("settings")))
             .child(
@@ -2634,17 +2777,28 @@ impl Render for AppView {
                 )
                 .into_any_element();
         }
+        let compact = window.viewport_size().width < px(860.);
         let body: AnyElement = match self.screen {
-            Screen::Downloads => h_flex()
+            Screen::Downloads => div()
+                .flex()
+                .when(compact, |view| view.flex_col())
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .child(self.render_sidebar(cx))
+                .min_w_0()
+                .child(self.render_queue_filters(compact, cx))
                 .child(self.render_downloads(cx))
                 .into_any_element(),
             Screen::Add => self.render_add(cx).into_any_element(),
             Screen::Torrents => self.render_torrents(cx).into_any_element(),
-            Screen::Settings => self.render_settings(cx).into_any_element(),
+            Screen::Settings => div()
+                .id("settings-content-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .child(self.render_settings(cx))
+                .into_any_element(),
             Screen::FirstRun => self.render_first_run(cx).into_any_element(),
             Screen::Mini => unreachable!("mini screen returns before the main shell"),
         };
@@ -2656,6 +2810,51 @@ impl Render for AppView {
             .child(body)
             .into_any_element()
     }
+}
+
+fn section_label(label: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .w_full()
+        .pt_2()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label)
+}
+
+fn compact_readout(label: &'static str, value: String, cx: &App) -> impl IntoElement {
+    v_flex()
+        .min_w(px(124.))
+        .rounded_sm()
+        .bg(cx.theme().muted)
+        .px_2()
+        .py_1()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(div().text_sm().child(value))
+}
+
+fn detail_line(label: &'static str, value: String, cx: &App) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .items_start()
+        .child(
+            div()
+                .w(px(96.))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().text_xs().child(value))
 }
 
 fn queue_metric(

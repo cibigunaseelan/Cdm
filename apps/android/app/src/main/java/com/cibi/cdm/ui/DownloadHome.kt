@@ -4,11 +4,13 @@ package com.cibi.cdm.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,10 +37,8 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -68,7 +69,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cibi.cdm.data.DownloadInput
@@ -82,17 +91,6 @@ import com.cibi.cdm.data.VideoDownloadStatus
 import kotlin.math.roundToInt
 
 private val Accent = Color(0xFF5856D6)
-private val Good = Color(0xFF248A3D)
-
-private enum class DownloadFilter(val label: String) {
-    All("All"),
-    Active("Active"),
-    Done("Done"),
-    Paused("Paused"),
-    Issues("Issues"),
-    Torrents("Torrents"),
-    Video("Video")
-}
 
 private data class DownloadItem(
     val id: String,
@@ -122,8 +120,9 @@ fun DownloadTheme(content: @Composable () -> Unit) {
     val fill = if (dark) Color(0xFF2C2C2E) else Color(0xFFE9E9EE)
     val scheme = if (dark) {
         darkColorScheme(
-            primary = Color(0xFF7D7AFF),
-            onPrimary = Color.White,
+            primary = Color(0xFFBAB8FF),
+            onPrimary = Color(0xFF252354),
+            tertiary = Color(0xFF8BDBA7),
             primaryContainer = Color(0xFF26254F),
             onPrimaryContainer = Color(0xFFD9D8FF),
             background = grouped,
@@ -138,6 +137,7 @@ fun DownloadTheme(content: @Composable () -> Unit) {
         lightColorScheme(
             primary = Accent,
             onPrimary = Color.White,
+            tertiary = Color(0xFF176735),
             primaryContainer = Color(0xFFE6E6FA),
             onPrimaryContainer = Color(0xFF2E2C8F),
             background = grouped,
@@ -176,7 +176,7 @@ fun DownloadTheme(content: @Composable () -> Unit) {
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun DownloadHome(
     sharedLink: String? = null,
@@ -345,6 +345,8 @@ internal fun DownloadHome(
         inFilter && (search.isBlank() || item.name.contains(search.trim(), ignoreCase = true))
     }.sortQueue(sort)
 
+    var removeCandidate by remember { mutableStateOf<String?>(null) }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         floatingActionButton = {
@@ -359,171 +361,213 @@ internal fun DownloadHome(
             }
         }
     ) { insets ->
-        Column(modifier = Modifier.fillMaxSize().padding(insets).padding(horizontal = 20.dp)) {
-            if (showSettings) {
-                SettingsScreen(
-                    wifiOnly = wifiOnly,
-                    folderLabel = folderLabel,
-                    videoSitesEnabled = videoSitesEnabled,
-                    videoEngineVersion = videoEngineVersion,
-                    ffmpegEngineVersion = ffmpegEngineVersion,
-                    videoEngineUpdate = videoEngineUpdate,
-                    onWifiOnlyChange = {
-                        wifiOnly = it
-                        onWifiOnlyChange(it)
-                    },
-                    onChooseFolder = onChooseFolder,
-                    onCheckVideoEngineUpdate = onCheckVideoEngineUpdate,
-                    onBack = { showSettings = false }
-                )
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Downloads",
-                        style = MaterialTheme.typography.headlineSmall,
-                        modifier = Modifier.weight(1f)
+        BoxWithConstraints(Modifier.fillMaxSize().padding(insets)) {
+            val gutter = if (maxWidth < 360.dp) 12.dp else 20.dp
+            Column(
+                modifier = Modifier.align(Alignment.TopCenter).widthIn(max = 720.dp)
+                    .fillMaxSize().padding(horizontal = gutter)
+            ) {
+                if (showSettings) {
+                    SettingsScreen(
+                        wifiOnly = wifiOnly,
+                        folderLabel = folderLabel,
+                        videoSitesEnabled = videoSitesEnabled,
+                        videoEngineVersion = videoEngineVersion,
+                        ffmpegEngineVersion = ffmpegEngineVersion,
+                        videoEngineUpdate = videoEngineUpdate,
+                        onWifiOnlyChange = {
+                            wifiOnly = it
+                            onWifiOnlyChange(it)
+                        },
+                        onChooseFolder = onChooseFolder,
+                        onCheckVideoEngineUpdate = onCheckVideoEngineUpdate,
+                        onBack = { showSettings = false }
                     )
-                    IconButton(onClick = onOpenBrowser) {
-                        Icon(Icons.Rounded.Language, contentDescription = "Open browser")
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Downloads",
+                            style = MaterialTheme.typography.headlineSmall,
+                            modifier = Modifier.weight(1f).semantics { heading() }
+                        )
+                        IconButton(onClick = onOpenBrowser) {
+                            Icon(Icons.Rounded.Language, contentDescription = "Open browser")
+                        }
+                        IconButton(onClick = { showSettings = true }) {
+                            Icon(Icons.Rounded.Settings, contentDescription = "Settings")
+                        }
                     }
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Rounded.Settings, contentDescription = "Settings")
-                    }
-                }
-                androidx.compose.foundation.lazy.LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 88.dp)
-                ) {
-                    item {
-                        QueueSummary(queueCounts, allItems.count { it.complete }, onSelect = { selected = it })
-                    }
-                    if (message != null) {
+                    androidx.compose.foundation.lazy.LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 88.dp)
+                    ) {
                         item {
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant,
+                            QueueSummary(queueCounts, allItems.count { it.complete }, onSelect = { selected = it })
+                        }
+                        if (message != null) {
+                            item {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = MaterialTheme.shapes.medium
+                                ) {
+                                    Text(
+                                        message,
+                                        modifier = Modifier.fillMaxWidth().padding(12.dp)
+                                            .semantics { liveRegion = LiveRegionMode.Polite },
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                        }
+                        item {
+                            OutlinedTextField(
+                                value = search,
+                                onValueChange = { search = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("Search downloads") },
+                                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                trailingIcon = {
+                                    if (search.isNotEmpty()) {
+                                        IconButton(onClick = { search = "" }) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Clear download search")
+                                        }
+                                    }
+                                },
+                                singleLine = true,
                                 shape = MaterialTheme.shapes.medium
+                            )
+                        }
+                        item {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                DownloadFilter.entries.forEach { filter ->
+                                    FilterChip(
+                                        selected = filter == selected,
+                                        onClick = { selected = filter },
+                                        label = { Text(filter.label) },
+                                        shape = CircleShape
+                                    )
+                                }
+                            }
+                        }
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    message,
-                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                                    style = MaterialTheme.typography.bodySmall
+                                    "${selected.label} · ${visibleItems.size}",
+                                    modifier = Modifier.weight(1f).semantics { heading() },
+                                    style = MaterialTheme.typography.titleMedium
                                 )
-                            }
-                        }
-                    }
-                    item {
-                        OutlinedTextField(
-                            value = search,
-                            onValueChange = { search = it },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Search downloads") },
-                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                            trailingIcon = {
-                                if (search.isNotEmpty()) {
-                                    IconButton(onClick = { search = "" }) {
-                                        Icon(Icons.Rounded.Close, contentDescription = "Clear download search")
+                                Box {
+                                    TextButton(onClick = { sortOpen = true }) {
+                                        Icon(Icons.Rounded.Sort, contentDescription = "Sort downloads")
+                                        Text(sort.label, modifier = Modifier.padding(start = 4.dp))
+                                    }
+                                    DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
+                                        QueueSort.entries.forEach { option ->
+                                            DropdownMenuItem(
+                                                text = { Text(option.label) },
+                                                onClick = {
+                                                    sort = option
+                                                    sortOpen = false
+                                                }
+                                            )
+                                        }
                                     }
                                 }
-                            },
-                            singleLine = true,
-                            shape = MaterialTheme.shapes.medium
-                        )
-                    }
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(7.dp)
-                        ) {
-                            DownloadFilter.entries.forEach { filter ->
-                                FilterChip(
-                                    selected = filter == selected,
-                                    onClick = { selected = filter },
-                                    label = { Text(filter.label) },
-                                    shape = CircleShape
-                                )
                             }
                         }
-                    }
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                "${selected.label} · ${visibleItems.size}",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Box {
-                                TextButton(onClick = { sortOpen = true }) {
-                                    Icon(Icons.Rounded.Sort, contentDescription = "Sort")
-                                    Text(sort.label, modifier = Modifier.padding(start = 4.dp))
-                                }
-                                DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
-                                    QueueSort.entries.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = { Text(option.label) },
-                                            onClick = {
-                                                sort = option
-                                                sortOpen = false
-                                            }
+                        items(visibleItems.size, key = { visibleItems[it].id }) { index ->
+                            val item = visibleItems[index]
+                            DownloadCard(
+                                item = item,
+                                onTogglePause = {
+                                    item.taskId?.let { if (item.paused || item.queued) onResume(it) else onPause(it) }
+                                    item.torrentId?.let { if (item.paused) onResumeTorrent(it) else onPauseTorrent(it) }
+                                    item.videoDownloadId?.let(onResumeVideo)
+                                },
+                                onCancelRunningVideo = { item.videoDownloadId?.let(onCancelVideo) },
+                                onRemove = { removeCandidate = item.id },
+                                onOpen = {
+                                    when {
+                                        item.torrentId != null && item.torrentFileId != null -> onPlayTorrent(
+                                            item.torrentId,
+                                            item.torrentFileId
+                                        )
+                                        item.taskId != null && item.filePath != null -> onPlayFile(
+                                            item.taskId,
+                                            item.filePath
+                                        )
+                                        item.videoDownloadId != null && item.filePath != null -> onPlayFile(
+                                            item.videoDownloadId,
+                                            item.filePath
                                         )
                                     }
                                 }
+                            )
+                        }
+                        if (visibleItems.isEmpty()) {
+                            item {
+                                EmptyDownloads(
+                                    state = queueEmptyState(
+                                        queueReady,
+                                        allItems.size,
+                                        message != null,
+                                        search.isNotBlank(),
+                                        selected
+                                    ),
+                                    loading = !queueReady && allItems.isEmpty() && message == null,
+                                    onAction = { action ->
+                                        when (action) {
+                                            QueueEmptyAction.Add -> showAddSheet = true
+                                            QueueEmptyAction.ClearSearch -> search = ""
+                                            QueueEmptyAction.ShowAll -> selected = DownloadFilter.All
+                                        }
+                                    }
+                                )
                             }
                         }
-                    }
-                    items(visibleItems.size, key = { visibleItems[it].id }) { index ->
-                        val item = visibleItems[index]
-                        DownloadCard(
-                            item = item,
-                            onTogglePause = {
-                                item.taskId?.let { if (item.paused || item.queued) onResume(it) else onPause(it) }
-                                item.torrentId?.let { if (item.paused) onResumeTorrent(it) else onPauseTorrent(it) }
-                                item.videoDownloadId?.let(onResumeVideo)
-                            },
-                            onCancelRunningVideo = { item.videoDownloadId?.let(onCancelVideo) },
-                            onRemove = {
-                                item.taskId?.let(onCancel)
-                                item.torrentId?.let(onRemoveTorrent)
-                                item.videoDownloadId?.let(onRemoveVideo)
-                            },
-                            onOpen = {
-                                when {
-                                    item.torrentId != null && item.torrentFileId != null -> onPlayTorrent(
-                                        item.torrentId,
-                                        item.torrentFileId
-                                    )
-                                    item.taskId != null && item.filePath != null -> onPlayFile(
-                                        item.taskId,
-                                        item.filePath
-                                    )
-                                    item.videoDownloadId != null && item.filePath != null -> onPlayFile(
-                                        item.videoDownloadId,
-                                        item.filePath
-                                    )
-                                }
-                            }
-                        )
-                    }
-                    if (visibleItems.isEmpty()) {
-                        item { EmptyDownloads(selected, search.isNotBlank()) }
-                    }
-                    item {
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            "Downloads are stored on this device.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(horizontal = 4.dp)
-                        )
+                        item {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Downloads are stored on this device.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    val pendingRemoval = allItems.firstOrNull { it.id == removeCandidate }
+    if (pendingRemoval != null) {
+        AlertDialog(
+            onDismissRequest = { removeCandidate = null },
+            title = { Text("Remove from queue?") },
+            text = { Text(pendingRemoval.name) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        removeCandidate = null
+                        pendingRemoval.taskId?.let(onCancel)
+                        pendingRemoval.torrentId?.let(onRemoveTorrent)
+                        pendingRemoval.videoDownloadId?.let(onRemoveVideo)
+                    }
+                ) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { removeCandidate = null }) { Text("Keep download") } }
+        )
     }
 
     if (showAddSheet) {
@@ -577,30 +621,31 @@ internal fun DownloadHome(
 
 @Composable
 private fun QueueSummary(counts: Map<QueueState, Int>, completed: Int, onSelect: (DownloadFilter) -> Unit) {
+    val active = (counts[QueueState.Downloading] ?: 0) + (counts[QueueState.Waiting] ?: 0)
+    val tiles = listOf(
+        DownloadFilter.Active to active,
+        DownloadFilter.Paused to (counts[QueueState.Paused] ?: 0),
+        DownloadFilter.Done to completed
+    )
     Surface(
         color = MaterialTheme.colorScheme.primaryContainer,
         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        shape = RoundedCornerShape(20.dp)
+        shape = RoundedCornerShape(22.dp)
     ) {
         Column(Modifier.fillMaxWidth().padding(14.dp)) {
-            Text("Queue overview", style = MaterialTheme.typography.titleMedium)
+            Text("Queue overview", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                val active = (counts[QueueState.Downloading] ?: 0) + (counts[QueueState.Waiting] ?: 0)
-                listOf(
-                    DownloadFilter.Active to active,
-                    DownloadFilter.Paused to (counts[QueueState.Paused] ?: 0),
-                    DownloadFilter.Done to completed
-                ).forEach { (filter, count) ->
-                    Surface(
-                        onClick = { onSelect(filter) },
-                        color = MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f).heightIn(min = 56.dp)
-                    ) {
-                        Column(Modifier.padding(8.dp)) {
-                            Text(count.toString(), style = MaterialTheme.typography.headlineSmall)
-                            Text(filter.label, style = MaterialTheme.typography.labelMedium)
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                if (stackQueueTiles(maxWidth.value, LocalDensity.current.fontScale)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        tiles.forEach { (filter, count) ->
+                            QueueTile(filter, count, Modifier.fillMaxWidth(), onSelect, compact = true)
+                        }
+                    }
+                } else {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        tiles.forEach { (filter, count) ->
+                            QueueTile(filter, count, Modifier.weight(1f), onSelect)
                         }
                     }
                 }
@@ -610,35 +655,64 @@ private fun QueueSummary(counts: Map<QueueState, Int>, completed: Int, onSelect:
 }
 
 @Composable
-private fun EmptyDownloads(filter: DownloadFilter, searching: Boolean) {
+private fun QueueTile(
+    filter: DownloadFilter,
+    count: Int,
+    modifier: Modifier,
+    onSelect: (DownloadFilter) -> Unit,
+    compact: Boolean = false
+) {
+    Surface(
+        onClick = { onSelect(filter) },
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.heightIn(min = 52.dp)
+    ) {
+        if (compact) {
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(filter.label, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Text(count.toString(), style = MaterialTheme.typography.titleMedium)
+            }
+        } else {
+            Column(Modifier.padding(10.dp)) {
+                Text(count.toString(), style = MaterialTheme.typography.headlineSmall)
+                Text(filter.label, style = MaterialTheme.typography.labelMedium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyDownloads(state: QueueEmpty, loading: Boolean, onAction: (QueueEmptyAction) -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(22.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 22.dp, vertical = 26.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(Icons.Rounded.Download, contentDescription = null, tint = Accent, modifier = Modifier.size(28.dp))
-            Spacer(Modifier.height(10.dp))
+            if (loading) {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
+            } else {
+                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(28.dp))
+            }
+            Text(state.title, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
             Text(
-                when {
-                    searching -> "No matching downloads"
-                    filter == DownloadFilter.Done -> "Nothing finished yet"
-                    else -> "No downloads here"
-                },
-                style = MaterialTheme.typography.titleMedium
-            )
-            Text(
-                if (searching) {
-                    "Try a different file name or clear the search."
-                } else {
-                    "Tap Add download or share a link."
-                },
+                state.detail,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium
+                style = MaterialTheme.typography.bodyMedium,
+                textAlign = TextAlign.Center
             )
+            state.action?.let { action ->
+                Button(onClick = { onAction(action) }) { Text(action.label) }
+            }
         }
     }
 }
@@ -651,10 +725,11 @@ private fun DownloadCard(
     onRemove: () -> Unit,
     onOpen: () -> Unit
 ) {
+    val playable = item.filePath != null && !item.failed
     Surface(
         color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(22.dp),
-        modifier = Modifier.fillMaxWidth().clickable(enabled = item.filePath != null, onClick = onOpen)
+        shape = RoundedCornerShape(18.dp),
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -667,12 +742,21 @@ private fun DownloadCard(
                     Icon(
                         if (item.complete) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
                         contentDescription = null,
-                        tint = if (item.complete) Good else Accent,
+                        tint = if (item.complete) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
                         modifier = Modifier.size(21.dp)
                     )
                 }
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                    Text(item.name, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+                    Text(
+                        item.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Text(
                         item.detail,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -691,13 +775,13 @@ private fun DownloadCard(
                     Icon(
                         when {
                             finished || cancelVideo -> Icons.Rounded.Close
-                            item.paused -> Icons.Rounded.PlayArrow
+                            item.paused || item.queued -> Icons.Rounded.PlayArrow
                             else -> Icons.Rounded.Pause
                         },
                         contentDescription = when {
                             item.complete || item.failed -> "Remove download"
                             cancelVideo -> "Cancel video download"
-                            item.paused -> "Resume download"
+                            item.paused || item.queued -> "Resume download"
                             else -> "Pause download"
                         },
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
@@ -706,7 +790,7 @@ private fun DownloadCard(
             }
             val statusColor = when {
                 item.failed -> MaterialTheme.colorScheme.error
-                item.state.isFinished() -> Good
+                item.state.isFinished() -> MaterialTheme.colorScheme.tertiary
                 else -> MaterialTheme.colorScheme.primary
             }
             Spacer(Modifier.height(12.dp))
@@ -727,15 +811,22 @@ private fun DownloadCard(
                 )
                 Text(
                     if (item.state == QueueState.Downloading) item.speed else "",
+                    modifier = Modifier.padding(start = 8.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.labelMedium
                 )
+            }
+            if (playable) {
+                TextButton(onClick = onOpen) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Text(if (item.complete) "Open file" else "Open preview")
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun AddDownloadSheet(
     link: String,
@@ -759,17 +850,21 @@ private fun AddDownloadSheet(
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onDismiss) { Text("Cancel", fontWeight = FontWeight.Normal) }
-                Text("New download", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Spacer(Modifier.size(64.dp))
-            }
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Paste download links", style = MaterialTheme.typography.headlineSmall)
-                Text(
-                    "Paste up to 50 direct links or magnets, one per line.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "New download",
+                        Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.headlineSmall
+                    )
+                    Text(
+                        "Paste up to 50 direct links or magnets, one per line.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close add download")
+                }
             }
             OutlinedTextField(
                 value = link,
@@ -784,39 +879,20 @@ private fun AddDownloadSheet(
                 shape = RoundedCornerShape(14.dp)
             )
             if (videoSitesEnabled) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Column {
                     Text(
-                        "Max quality",
+                        "Video quality limit",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    listOf(480, 720, 1080).forEach { height ->
-                        AssistChip(
-                            onClick = { onVideoMaxHeightChange(height) },
-                            label = { Text("${height}p") },
-                            shape = CircleShape,
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = if (videoMaxHeight ==
-                                    height
-                                ) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.surface
-                                },
-                                labelColor = if (videoMaxHeight ==
-                                    height
-                                ) {
-                                    Color.White
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            ),
-                            border = null
-                        )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(480, 720, 1080).forEach { height ->
+                            FilterChip(
+                                selected = videoMaxHeight == height,
+                                onClick = { onVideoMaxHeightChange(height) },
+                                label = { Text("${height}p") }
+                            )
+                        }
                     }
                 }
             }
@@ -853,16 +929,19 @@ private fun AddDownloadSheet(
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }
-                        Switch(checked = wifiOnly, onCheckedChange = onWifiOnlyChange)
+                        Switch(
+                            checked = wifiOnly,
+                            onCheckedChange = onWifiOnlyChange,
+                            modifier = Modifier.semantics { contentDescription = "Wi-Fi only" }
+                        )
                     }
                 }
             }
             Button(
                 onClick = onAdd,
                 enabled = queueReady && link.isNotBlank(),
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = Accent)
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                shape = RoundedCornerShape(16.dp)
             ) {
                 Text(
                     if (queueReady) "Add to downloads" else "Starting download engine…",
@@ -891,7 +970,7 @@ private fun SettingsScreen(
     onCheckVideoEngineUpdate: () -> Unit,
     onBack: () -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Row(
             modifier = Modifier.fillMaxWidth().height(48.dp),
             horizontalArrangement = Arrangement.SpaceBetween,

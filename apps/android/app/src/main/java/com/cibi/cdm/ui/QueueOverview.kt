@@ -33,3 +33,57 @@ internal fun <T : QueueRow> List<T>.sortQueue(sort: QueueSort): List<T> = when (
 internal fun QueueState.isInProgress(): Boolean = this == QueueState.Downloading || this == QueueState.Waiting
 
 internal fun QueueState.isFinished(): Boolean = this == QueueState.Complete || this == QueueState.Seeding
+
+internal enum class DownloadFilter(val label: String) {
+    All("All"),
+    Active("Active"),
+    Done("Done"),
+    Paused("Paused"),
+    Issues("Issues"),
+    Torrents("Torrents"),
+    Video("Video")
+}
+
+internal enum class QueueEmptyAction(val label: String) {
+    Add("Add download"),
+    ClearSearch("Clear search"),
+    ShowAll("Show all downloads")
+}
+
+internal data class QueueEmpty(val title: String, val detail: String, val action: QueueEmptyAction? = null)
+
+internal fun queueEmptyState(
+    ready: Boolean,
+    total: Int,
+    hasMessage: Boolean,
+    searching: Boolean,
+    filter: DownloadFilter
+): QueueEmpty = when {
+    !ready && total == 0 && !hasMessage ->
+        QueueEmpty("Preparing downloads", "Cdm is loading your saved queue.")
+    !ready && total == 0 ->
+        QueueEmpty("Download queue unavailable", "Check the message above before adding a download.")
+    searching ->
+        QueueEmpty("No matching downloads", "Clear the search to see this filter again.", QueueEmptyAction.ClearSearch)
+    total == 0 ->
+        QueueEmpty(
+            "Ready for your first download",
+            "Paste a file or magnet link, or share one from another app.",
+            QueueEmptyAction.Add
+        )
+    else -> QueueEmpty(
+        when (filter) {
+            DownloadFilter.Active -> "No downloads in progress"
+            DownloadFilter.Paused -> "No paused downloads"
+            DownloadFilter.Done -> "No completed downloads"
+            DownloadFilter.Issues -> "No download issues"
+            DownloadFilter.Torrents -> "No torrents"
+            DownloadFilter.Video -> "No video downloads"
+            DownloadFilter.All -> "No downloads"
+        },
+        "Your other downloads are still in the queue.",
+        QueueEmptyAction.ShowAll
+    )
+}
+
+internal fun stackQueueTiles(widthDp: Float, fontScale: Float): Boolean = widthDp < 290f || fontScale >= 1.3f

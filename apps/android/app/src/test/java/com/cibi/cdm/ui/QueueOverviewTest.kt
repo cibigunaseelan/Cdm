@@ -1,6 +1,9 @@
 package com.cibi.cdm.ui
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class QueueOverviewTest {
@@ -34,5 +37,25 @@ class QueueOverviewTest {
                 it.name
             }
         )
+    }
+
+    @Test
+    fun emptyStatesSeparateStartupFailureNewUserAndSearchRecovery() {
+        assertEquals("Preparing downloads", queueEmptyState(false, 0, false, false, DownloadFilter.All).title)
+        val unavailable = queueEmptyState(false, 0, true, false, DownloadFilter.All)
+        assertEquals("Download queue unavailable", unavailable.title)
+        assertNull(unavailable.action)
+        assertEquals(QueueEmptyAction.Add, queueEmptyState(true, 0, false, false, DownloadFilter.All).action)
+        assertEquals(QueueEmptyAction.ClearSearch, queueEmptyState(true, 2, false, true, DownloadFilter.Video).action)
+        val paused = queueEmptyState(true, 2, false, false, DownloadFilter.Paused)
+        assertEquals("No paused downloads", paused.title)
+        assertEquals(QueueEmptyAction.ShowAll, paused.action)
+    }
+
+    @Test
+    fun usesStackedSummaryAtNarrowWidthsOrEnlargedFontSizes() {
+        assertTrue(stackQueueTiles(widthDp = 289f, fontScale = 1f))
+        assertTrue(stackQueueTiles(widthDp = 370f, fontScale = 1.3f))
+        assertFalse(stackQueueTiles(widthDp = 290f, fontScale = 1f))
     }
 }
