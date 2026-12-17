@@ -1,7 +1,7 @@
 use app_desktop::view_model::{
-    eta_seconds, graph_push, remap_selected_row, segment_fraction, t, AddForm, AddValidation,
-    AppSettings, Category, DownloadListModel, FirstRun, NotificationPolicy, SetupStep, SortColumn,
-    SortOrder, UiNotification,
+    eta_seconds, graph_push, queue_progress_percent, remap_selected_row, segment_fraction, t,
+    AddForm, AddValidation, AppSettings, Category, DownloadListModel, FirstRun, NotificationPolicy,
+    SetupStep, SortColumn, SortOrder, UiNotification,
 };
 use core_api::{
     AddRequest, Command, Engine, EngineConfig, Event, EventKind, Query, Reply, TaskInfo,
@@ -97,27 +97,24 @@ impl DownloadTable {
         cx.notify();
     }
 
-    fn label(&self, row: usize, col: usize) -> String {
-        let Some(id) = self.visible.get(row).copied() else {
-            return String::new();
-        };
-        let Some(task) = self.model.row(id) else {
-            return String::new();
-        };
+    fn task_at(&self, row: usize) -> Option<&TaskInfo> {
+        self.visible.get(row).and_then(|id| self.model.row(*id))
+    }
+
+    fn label(&self, task: &TaskInfo, col: usize) -> String {
         match col {
             0 => task.filename.clone().unwrap_or_else(|| task.url.clone()),
             1 => task.size.map(format_size).unwrap_or_else(|| "—".into()),
-            2 => task
-                .size
-                .filter(|size| *size > 0)
-                .map(|size| format!("{}%", task.done.saturating_mul(100) / size))
+            2 => queue_progress_percent(task)
+                .map(|progress| format!("{progress}%"))
                 .unwrap_or_else(|| "—".into()),
-            3 => format_rate(self.model.speed(id)),
-            4 => task
+            3 if task.state == TaskState::Running => format_rate(self.model.speed(task.id)),
+            4 if task.state == TaskState::Running => task
                 .size
-                .and_then(|size| eta_seconds(size, task.done, self.model.speed(id)))
+                .and_then(|size| eta_seconds(size, task.done, self.model.speed(task.id)))
                 .map(format_duration)
                 .unwrap_or_else(|| "—".into()),
+            3 | 4 => "—".into(),
             5 => task.created_at.to_string(),
             _ => t(task.state.as_str()).into(),
         }
@@ -135,7 +132,7 @@ impl TableDelegate for DownloadTable {
 
     fn column(&self, col: usize, _: &App) -> Column {
         match col {
-            0 => Column::new("name", t("name")).width(px(360.)).sortable(),
+            0 => Column::new("name", t("name")).width(px(286.)).sortable(),
             1 => Column::new("size", t("size"))
                 .width(px(104.))
                 .text_right()
@@ -205,7 +202,7 @@ impl TableDelegate for DownloadTable {
     }
 
     fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
-        Some(self.label(row, col).into())
+        self.task_at(row).map(|task| self.label(task, col).into())
     }
 
     fn render_td(
@@ -213,23 +210,78 @@ impl TableDelegate for DownloadTable {
         row: usize,
         col: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        div().px_3().py_2().child(self.label(row, col))
+        let task = self.task_at(row);
+        let label = task.map(|task| self.label(task, col)).unwrap_or_default();
+        let mut cell = div().w_full().min_w_0().px_2().py_1().text_sm();
+        if col == 2 {
+            let progress = task.and_then(queue_progress_percent);
+            cell = cell.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .h(px(5.))
+                            .w(px(45.))
+                            .overflow_hidden()
+                            .rounded_sm()
+                            .bg(cx.theme().muted)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(f32::from(progress.unwrap_or(0)) / 100.))
+                                    .bg(cx.theme().primary),
+                            ),
+                    )
+                    .child(div().text_xs().child(label)),
+            );
+        } else if col == 6 {
+            cell = cell.when_some(task, |cell, task| cell.child(status_badge(task.state, cx)));
+        } else {
+            cell = cell.child(
+                div()
+                    .truncate()
+                    .when(col == 0, |text| text.font_weight(FontWeight::SEMIBOLD))
+                    .child(label),
+            );
+        }
+        cell
     }
 
     fn render_empty(
         &mut self,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let empty_queue = self.model.tasks().is_empty();
         v_flex()
             .w_full()
             .items_center()
             .justify_center()
+            .gap_1()
             .py_12()
-            .child(div().text_lg().child(t("no_downloads")))
-            .child(div().text_sm().child(t("empty_hint")))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t(if empty_queue {
+                        "no_downloads"
+                    } else {
+                        "no_matching_downloads"
+                    })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t(if empty_queue {
+                        "empty_hint"
+                    } else {
+                        "filter_empty_hint"
+                    })),
+            )
     }
 }
 
@@ -1325,13 +1377,21 @@ impl AppView {
             .label(t("add"))
             .accessibility_label(t("add"))
             .on_click(cx.listener(|this, _, _, cx| this.switch_screen(Screen::Add, cx)));
+        let queue = Button::new("queue-view")
+            .ghost()
+            .label(t("queue"))
+            .accessibility_label(t("queue"))
+            .when(self.screen == Screen::Downloads, |button| button.primary())
+            .on_click(cx.listener(|this, _, _, cx| this.switch_screen(Screen::Downloads, cx)));
         let torrents = Button::new("torrents-view")
             .ghost()
+            .when(self.screen == Screen::Torrents, |button| button.primary())
             .label(t("torrents"))
             .accessibility_label(t("torrents"))
             .on_click(cx.listener(|this, _, _, cx| this.switch_screen(Screen::Torrents, cx)));
         let settings = Button::new("settings-view")
             .ghost()
+            .when(self.screen == Screen::Settings, |button| button.primary())
             .label(t("settings"))
             .accessibility_label(t("settings"))
             .on_click(cx.listener(|this, _, _, cx| this.switch_screen(Screen::Settings, cx)));
@@ -1349,10 +1409,11 @@ impl AppView {
                     .font_weight(FontWeight::BOLD)
                     .child(t("app_name")),
             )
-            .child(div().flex_1())
-            .child(add)
+            .child(queue)
             .child(torrents)
             .child(settings)
+            .child(div().flex_1())
+            .child(add)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1361,16 +1422,25 @@ impl AppView {
         let rows = [
             (Category::All, t("all_downloads"), counts.all),
             (Category::Active, t("active"), counts.active),
-            (Category::Queued, t("queued"), counts.queued),
+            (Category::Queued, t("queue_waiting"), counts.queued),
             (Category::Finished, t("finished"), counts.finished),
         ];
         v_flex()
-            .w(px(190.))
+            .w(px(162.))
+            .flex_shrink_0()
             .h_full()
-            .p_2()
+            .p_3()
             .gap_1()
             .border_r_1()
             .border_color(cx.theme().border)
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t("queue_views")),
+            )
             .children(rows.into_iter().map(|(category, label, count)| {
                 let active = category == selected;
                 Button::new(category.key())
@@ -1389,35 +1459,70 @@ impl AppView {
                         cx.notify();
                     }))
             }))
-            .child(
-                Button::new("sidebar-torrents")
-                    .ghost()
-                    .w_full()
-                    .justify_start()
-                    .label(t("torrents"))
-                    .on_click(
-                        cx.listener(|this, _, _, cx| this.switch_screen(Screen::Torrents, cx)),
-                    ),
-            )
     }
 
     fn render_downloads(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected_id(cx);
         let detail = selected.and_then(|id| self.table.read(cx).delegate().model.row(id).cloned());
         let state = detail.as_ref().map(|task| task.state);
+        let delegate = self.table.read(cx).delegate();
+        let visible = delegate.visible.len();
+        let total = delegate.model.tasks().len();
+        let summary = delegate.model.queue_summary();
         let table = DataTable::new(&self.table).stripe(true);
+        let overview = h_flex()
+            .w_full()
+            .gap_2()
+            .flex_wrap()
+            .child(queue_metric(
+                t("queue_rate"),
+                format_rate(summary.download_bps),
+                true,
+                cx,
+            ))
+            .child(queue_metric(
+                t("running"),
+                summary.active.to_string(),
+                false,
+                cx,
+            ))
+            .child(queue_metric(
+                t("queue_waiting"),
+                summary.waiting.to_string(),
+                false,
+                cx,
+            ))
+            .child(queue_metric(
+                t("completed"),
+                summary.completed.to_string(),
+                false,
+                cx,
+            ));
         let filter = Input::new(&self.search)
             .small()
             .cleanable(true)
             .aria_label(t("filter_active"));
         let toolbar = h_flex()
             .w_full()
-            .h(px(48.))
-            .px_3()
-            .gap_2()
+            .flex_wrap()
+            .px_2()
+            .py_1()
+            .gap_1()
             .items_center()
-            .child(filter)
-            .child(div().flex_1())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w(px(194.))
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t("search")),
+                    )
+                    .child(div().flex_1().min_w_0().child(filter)),
+            )
             .child(
                 Button::new("pause-task")
                     .ghost()
@@ -1449,7 +1554,8 @@ impl AppView {
             .child(
                 Button::new("reveal-download")
                     .ghost()
-                    .label(t("reveal_download"))
+                    .label(t("queue_reveal"))
+                    .accessibility_label(t("reveal_download"))
                     .disabled(selected.is_none())
                     .on_click(cx.listener(|this, _, _, cx| this.reveal_download(cx))),
             )
@@ -1484,27 +1590,73 @@ impl AppView {
                         }
                     })),
             );
-        let detail_panel = if self.detail_expanded {
-            self.render_detail(detail, cx).into_any_element()
-        } else {
-            div().h(px(1.)).bg(cx.theme().border).into_any_element()
-        };
+        let detail_panel = self
+            .detail_expanded
+            .then(|| self.render_detail(detail, cx).into_any_element());
         v_flex()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
-            .child(toolbar)
+            .p_3()
+            .gap_2()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child(t("download_queue")),
+            )
+            .child(overview)
             .when_some(self.task_action_error.clone(), |view, error| {
                 view.child(
                     div()
                         .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(cx.theme().muted)
                         .text_sm()
                         .text_color(cx.theme().danger)
                         .child(error),
                 )
             })
-            .child(div().flex_1().min_h_0().child(table))
-            .child(detail_panel)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .px_3()
+                            .pt_2()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t("transfers")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        t("queue_visible_count")
+                                            .replace("{visible}", &visible.to_string())
+                                            .replace("{total}", &total.to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(toolbar)
+                    .child(div().flex_1().min_h_0().child(table)),
+            )
+            .when_some(detail_panel, |view, panel| view.child(panel))
     }
 
     fn render_detail(&self, detail: Option<TaskInfo>, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1515,6 +1667,13 @@ impl AppView {
             (DetailTab::Info, t("detail_info")),
             (DetailTab::Log, t("detail_log")),
         ];
+        let heading = detail.as_ref().map(|task| {
+            (
+                task.filename.clone().unwrap_or_else(|| task.url.clone()),
+                task.state,
+                queue_progress_percent(task),
+            )
+        });
         let content: AnyElement = match tab {
             DetailTab::Segments => {
                 if self.segments.is_empty() {
@@ -1588,9 +1747,41 @@ impl AppView {
         };
         v_flex()
             .w_full()
-            .h(px(154.))
-            .border_t_1()
+            .h(px(160.))
+            .flex_shrink_0()
+            .rounded_sm()
+            .border_1()
             .border_color(cx.theme().border)
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .bg(cx.theme().muted)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t("details")),
+                    )
+                    .when_some(heading, |bar, (name, state, progress)| {
+                        bar.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .child(status_badge(state, cx))
+                        .when_some(progress, |bar, progress| {
+                            bar.child(div().text_xs().child(format!("{progress}%")))
+                        })
+                    }),
+            )
             .child(
                 h_flex()
                     .h(px(38.))
@@ -2465,6 +2656,65 @@ impl Render for AppView {
             .child(body)
             .into_any_element()
     }
+}
+
+fn queue_metric(
+    label: &'static str,
+    value: String,
+    highlighted: bool,
+    cx: &App,
+) -> impl IntoElement {
+    v_flex()
+        .flex_1()
+        .min_w(px(120.))
+        .rounded_sm()
+        .border_1()
+        .border_color(if highlighted {
+            cx.theme().primary
+        } else {
+            cx.theme().border
+        })
+        .bg(if highlighted {
+            cx.theme().muted
+        } else {
+            cx.theme().background
+        })
+        .px_3()
+        .py_2()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .truncate()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(
+            div()
+                .text_lg()
+                .truncate()
+                .font_weight(FontWeight::BOLD)
+                .child(value),
+        )
+}
+
+fn status_badge(state: TaskState, cx: &App) -> impl IntoElement {
+    let dot = match state {
+        TaskState::Running => cx.theme().primary,
+        TaskState::Completed => cx.theme().success,
+        TaskState::Failed => cx.theme().danger,
+        TaskState::Paused => cx.theme().warning,
+        TaskState::Queued | TaskState::Cancelled => cx.theme().muted_foreground,
+    };
+    h_flex()
+        .items_center()
+        .gap_1()
+        .rounded_sm()
+        .bg(cx.theme().muted)
+        .px_2()
+        .py_1()
+        .child(div().size(px(6.)).rounded_full().bg(dot))
+        .child(div().text_xs().child(t(state.as_str())))
 }
 
 fn form_field(label: &'static str, field: impl IntoElement) -> impl IntoElement {

@@ -79,6 +79,14 @@ pub struct CategoryCounts {
     pub finished: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueueSummary {
+    pub active: usize,
+    pub waiting: usize,
+    pub completed: usize,
+    pub download_bps: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DownloadListModel {
     tasks: Vec<TaskInfo>,
@@ -156,6 +164,25 @@ impl DownloadListModel {
             }
             _ => {}
         }
+    }
+
+    /// Fleet totals describe the entire download queue, independent of search and category.
+    pub fn queue_summary(&self) -> QueueSummary {
+        self.tasks
+            .iter()
+            .fold(QueueSummary::default(), |mut summary, task| {
+                match task.state {
+                    TaskState::Running => {
+                        summary.active += 1;
+                        summary.download_bps =
+                            summary.download_bps.saturating_add(self.speed(task.id));
+                    }
+                    TaskState::Queued | TaskState::Paused => summary.waiting += 1,
+                    TaskState::Completed => summary.completed += 1,
+                    TaskState::Failed | TaskState::Cancelled => {}
+                }
+                summary
+            })
     }
 
     pub fn counts(&self) -> CategoryCounts {
@@ -253,6 +280,15 @@ pub fn remap_selected_row(selected: Option<TaskId>, visible: &[TaskId]) -> Optio
 
 fn name(task: &TaskInfo) -> &str {
     task.filename.as_deref().unwrap_or(&task.url)
+}
+
+/// Presentation progress: completed is full even when the server never announced a length.
+pub fn queue_progress_percent(task: &TaskInfo) -> Option<u8> {
+    if task.state == TaskState::Completed {
+        return Some(100);
+    }
+    let total = task.size.filter(|size| *size > 0)?;
+    Some((u128::from(task.done.min(total)) * 100 / u128::from(total)) as u8)
 }
 
 fn progress(task: &TaskInfo) -> f64 {
@@ -716,6 +752,45 @@ mod tests {
             connections: Some(8),
             created_at,
         }
+    }
+
+    #[test]
+    fn queue_overview_counts_only_completed_and_sums_live_rates_regardless_of_filter() {
+        let mut model = DownloadListModel::default();
+        model.replace_tasks(vec![
+            row(1, "live.iso", TaskState::Running, 1),
+            row(2, "paused.iso", TaskState::Paused, 2),
+            row(3, "complete.iso", TaskState::Completed, 3),
+            row(4, "failed.iso", TaskState::Failed, 4),
+        ]);
+        model
+            .speeds
+            .extend([(TaskId(1), 24_000), (TaskId(2), 900), (TaskId(3), 200)]);
+        model.filter = "hidden".into();
+        assert!(model.visible_ids().is_empty());
+        assert_eq!(
+            model.queue_summary(),
+            QueueSummary {
+                active: 1,
+                waiting: 1,
+                completed: 1,
+                download_bps: 24_000,
+            }
+        );
+    }
+
+    #[test]
+    fn progress_handles_unknown_lengths_overshoot_and_large_files() {
+        let mut task = row(1, "large.iso", TaskState::Running, 1);
+        task.size = Some(u64::MAX - 1);
+        task.done = u64::MAX / 2;
+        assert_eq!(queue_progress_percent(&task), Some(50));
+        task.done = u64::MAX;
+        assert_eq!(queue_progress_percent(&task), Some(100));
+        task.size = None;
+        assert_eq!(queue_progress_percent(&task), None);
+        task.state = TaskState::Completed;
+        assert_eq!(queue_progress_percent(&task), Some(100));
     }
 
     #[test]

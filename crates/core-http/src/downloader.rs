@@ -1286,6 +1286,9 @@ async fn single_stream(
         ranges: false,
         resumed_bytes: 0,
     });
+    // Slow single-stream downloads may take a long time to fill FLUSH_AT.
+    // Periodic flushes make the live progress reflect bytes actually written.
+    let progress_interval = opts.adapt_interval.max(Duration::from_millis(50));
     let mut attempt = 0u32;
     let total = loop {
         let Some(sent) = opts
@@ -1304,7 +1307,17 @@ async fn single_stream(
         };
         let result: Result<u64, String> = match sent {
             Ok((mut resp, _)) if resp.status().is_success() => {
+                if attempt > 0 {
+                    emit(Event::Progress {
+                        done: 0,
+                        total: probe.size,
+                        rate: 0.0,
+                        connections: 1,
+                    });
+                }
                 let mut pos = 0u64;
+                let mut last_report_at = Instant::now();
+                let mut last_report_pos = 0;
                 let mut buf = Vec::with_capacity(FLUSH_AT + 64 * 1024);
                 let mut failure = None;
                 loop {
@@ -1320,7 +1333,8 @@ async fn single_stream(
                                 return Ok(Outcome::Paused);
                             }
                             buf.extend_from_slice(&c);
-                            if buf.len() >= FLUSH_AT {
+                            let report_due = last_report_at.elapsed() >= progress_interval;
+                            if buf.len() >= FLUSH_AT || report_due {
                                 let n = buf.len() as u64;
                                 let (b, r) =
                                     write_blocking(&sink, pos, std::mem::take(&mut buf)).await;
@@ -1328,6 +1342,18 @@ async fn single_stream(
                                 r.map_err(io_to_error)?;
                                 buf.clear();
                                 pos += n;
+                                if report_due {
+                                    let now = Instant::now();
+                                    let seconds = now.duration_since(last_report_at).as_secs_f64();
+                                    emit(Event::Progress {
+                                        done: pos,
+                                        total: probe.size,
+                                        rate: (pos - last_report_pos) as f64 / seconds,
+                                        connections: 1,
+                                    });
+                                    last_report_at = now;
+                                    last_report_pos = pos;
+                                }
                             }
                         }
                         Some(Ok(None)) => break,

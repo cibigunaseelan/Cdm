@@ -14,4 +14,5 @@ Baseline: `727cdd6785cf2b1100142bcd78a7f79c3e380074`. Scope: Rust engine and CLI
 
 - [Competitor matrix and roadmap](feature-matrix.md)
 - [Test and release evidence](verification.md)
+- [Queue redesign and follow-up audit](queue-redesign.md)
 - [Existing threat model](../threat-model.md) and [torrent privacy notice](../torrent-network-privacy.md)

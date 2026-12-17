@@ -1157,6 +1157,7 @@ version = "0.0.1"
 dependencies = [
  "core_api",
  "core_http",
+ "core_torrent",
  "core_types",
  "sha2 0.10.9",
  "tempfile",

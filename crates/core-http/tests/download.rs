@@ -132,6 +132,54 @@ async fn part_file_is_preallocated_to_full_size() {
 }
 
 #[tokio::test]
+async fn single_stream_reports_live_progress_with_known_and_unknown_lengths() {
+    let _serial = serial().await;
+    let size = MB / 4;
+    for known_length in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::new(size).ignore_ranges().throttle(size);
+        let server = TestServer::start(if known_length {
+            config
+        } else {
+            config.unknown_size()
+        })
+        .await;
+        let mut options = opts(dir.path());
+        let interim = Arc::new(Mutex::new(Vec::new()));
+        let events = interim.clone();
+        options.events = Some(Arc::new(move |event| {
+            if let Event::Progress {
+                done,
+                total,
+                rate,
+                connections,
+            } = event
+            {
+                if done > 0 && done < size {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push((done, total, rate, connections));
+                }
+            }
+        }));
+
+        let result = completed(download(&server.url(), options).await.unwrap());
+        assert_identical(&result.path, size);
+        assert_eq!(
+            result.resumed_from, 0,
+            "single-stream download is not resumable"
+        );
+        let events = interim.lock().unwrap();
+        assert!(!events.is_empty(), "progress must arrive before completion");
+        assert!(events.windows(2).all(|p| p[0].0 < p[1].0));
+        assert!(events.iter().all(|&(_, total, rate, connections)| {
+            total == known_length.then_some(size) && rate > 0.0 && connections == 1
+        }));
+    }
+}
+
+#[tokio::test]
 async fn falls_back_to_one_stream_when_ranges_are_unsupported() {
     let _serial = serial().await;
     let dir = tempfile::tempdir().unwrap();

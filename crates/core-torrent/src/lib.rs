@@ -21,7 +21,10 @@ pub const CRATE: &str = "core-torrent";
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 
+mod inspect;
 pub mod nat_pmp;
+
+pub use inspect::{inspect_torrent_file, TorrentSummary};
 
 /// Network behavior for a torrent session.
 #[derive(Debug, Clone)]
@@ -300,7 +303,7 @@ impl TorrentManager {
                     "metadata preflight returned an unexpected response".into(),
                 ));
             };
-            let files = validate_metadata(&metadata)?;
+            let files = collect_files(&metadata.info)?;
             Ok(PreparedTorrent {
                 metadata,
                 files,
@@ -680,9 +683,11 @@ fn validate_add_options(options: &AddOptions) -> Result<(), Error> {
     Ok(())
 }
 
-fn validate_metadata(metadata: &ListOnlyResponse) -> Result<Vec<TorrentFile>, Error> {
+fn collect_files(
+    info: &librqbit::ValidatedTorrentMetaV1Info<impl AsRef<[u8]>>,
+) -> Result<Vec<TorrentFile>, Error> {
     let mut files = Vec::new();
-    for (index, file) in metadata.info.iter_file_details().enumerate() {
+    for (index, file) in info.iter_file_details().enumerate() {
         let path = file.filename.to_pathbuf();
         if file.attrs().symlink
             || path.as_os_str().is_empty()

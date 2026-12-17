@@ -1,12 +1,29 @@
-:root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
-body { margin: 0; min-width: 340px; max-width: 440px; }
-main { padding: 16px; }
-h1 { font-size: 16px; margin: 0 0 12px; }
-.setting { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; }
-details { margin-top: 12px; }
-details label { display: grid; gap: 4px; margin-top: 8px; font-size: 12px; }
-details input { width: 100%; box-sizing: border-box; }
-#status { min-height: 1em; }
-ul { list-style: none; padding: 0; margin: 0; }
-li { border-top: 1px solid #8886; padding: 10px 0; overflow-wrap: anywhere; }
-button { margin-top: 6px; }
+:root {
+  color-scheme: light dark;
+  font: 14px/1.45 system-ui, sans-serif;
+  color: CanvasText;
+  background: Canvas;
+  --line: color-mix(in srgb, CanvasText 18%, Canvas);
+  --muted: color-mix(in srgb, CanvasText 75%, Canvas);
+}
+body { margin: 0; min-width: 320px; max-width: 440px; }
+main { padding: 18px; }
+h1 { font-size: 22px; margin: 2px 0 0; line-height: 1.2; }
+.eyebrow { margin: 0; color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.intro, #status, .hint { color: var(--muted); margin: 8px 0; overflow-wrap: anywhere; }
+#status { min-height: 1.45em; }
+.filter:not([hidden]), details label:not(.setting) { display: grid; gap: 4px; margin-top: 8px; font-size: 12px; }
+input:not([type="checkbox"]) { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 6px; padding: 7px 8px; font: inherit; }
+button { border: 1px solid var(--line); border-radius: 7px; padding: 6px 10px; font: inherit; cursor: pointer; }
+button:disabled { cursor: wait; opacity: .7; }
+.primary { width: 100%; background: #174ea6; color: #fff; border-color: transparent; font-weight: 650; }
+:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+ul { list-style: none; padding: 0; margin: 0; max-height: 265px; overflow-y: auto; }
+li:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 2px; border-top: 1px solid var(--line); }
+.media-name { font-weight: 600; overflow-wrap: anywhere; }
+.media-site { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+li button { white-space: nowrap; }
+details { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+summary { cursor: pointer; }
+.setting { display: flex; align-items: flex-start; gap: 6px; margin-top: 10px; font-size: 12px; }
+#save-rules { margin-top: 8px; }

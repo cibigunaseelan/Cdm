@@ -9,15 +9,19 @@ use core_types::{AfterQueue, TaskState};
 use std::io::Write;
 
 mod batch;
+mod torrent_inspect;
 use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "\
 usage: cdm get <url> [options]
-       cdm batch <manifest.txt> [-o <dir>] [--quiet]
+       cdm batch <manifest.txt> [-o <dir>] [--quiet] [--continue-on-error] [--only-lines <n,n,...>]
+       cdm torrent-inspect <local .torrent file>
 
   batch reads up to 100 HTTP(S) URLs, one per line; blank lines and # comments
   are ignored. It validates the full list, then downloads in order.
+  --continue-on-error keeps going after a failed transfer; --only-lines
+  retries selected physical manifest lines, without repeating other downloads.
 
   -o, --output <dir>          folder for the file (default: current folder)
   -n, --name <file>           file name to use instead of the server's
@@ -148,6 +152,7 @@ async fn main() -> ExitCode {
             }
             Err(e) => fail(&e),
         },
+        Some("torrent-inspect") => torrent_inspect::run(args),
         Some("batch") => {
             if let Err(error) = batch::run(args).await {
                 return match error {

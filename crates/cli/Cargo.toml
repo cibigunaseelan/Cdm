@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 core_api = { path = "../core-api" }
 core_http = { path = "../core-http" }
+core_torrent = { path = "../core-torrent" }
 core_types = { path = "../core-types" }
 tokio = { workspace = true, features = ["signal"] }
 tokio-util = "0.7"

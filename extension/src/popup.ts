@@ -7,6 +7,30 @@ const headerPermission = document.querySelector<HTMLInputElement>("#headers");
 const minimumInput = document.querySelector<HTMLInputElement>("#minimum");
 const extensionsInput = document.querySelector<HTMLInputElement>("#extensions");
 const excludedInput = document.querySelector<HTMLInputElement>("#excluded");
+const scanButton = document.querySelector<HTMLButtonElement>("#scan");
+const filterControl = document.querySelector<HTMLLabelElement>("#filter-control");
+const filterInput = document.querySelector<HTMLInputElement>("#filter-results");
+const resultCount = document.querySelector<HTMLParagraphElement>("#result-count");
+let resultRows: Array<{ row: HTMLLIElement; searchText: string }> = [];
+
+function updateResultFilter(): void {
+  const query = filterInput?.value.trim().toLowerCase() ?? "";
+  let visible = 0;
+  for (const { row, searchText } of resultRows) {
+    row.hidden = !searchText.includes(query);
+    if (!row.hidden) visible++;
+  }
+  if (resultCount) resultCount.textContent = query
+    ? visible ? `${visible} of ${resultRows.length} results` : "No results match your filter."
+    : "";
+}
+
+function filename(pathname: string): string {
+  const name = pathname.split("/").filter(Boolean).at(-1);
+  if (!name) return "Media file";
+  try { return decodeURIComponent(name); } catch { return name; }
+}
+
 
 function setStatus(message: string): void { if (status) status.textContent = message; }
 
@@ -24,19 +48,32 @@ async function scan(): Promise<void> {
       return;
     }
   }
-  if (list) list.replaceChildren();
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id || !tab.url) { setStatus("Open a normal web page to scan media."); return; }
   const result = await browser.runtime.sendMessage({ type: "SCAN_ACTIVE_TAB", tabId: tab.id }) as { candidates?: MediaCandidate[]; pageUrl?: string; title?: string; error?: string };
   if (!result?.pageUrl || result.error) { setStatus(result?.error ?? "Could not scan this page."); return; }
   const { rules } = await browser.storage.local.get("rules");
   const candidates = normalizeCandidates(result.candidates ?? [], result.pageUrl, sanitizeRules(rules));
-  setStatus(candidates.length ? `${candidates.length} media item(s) found` : "No media matched your rules.");
+  setStatus(candidates.length
+    ? `${candidates.length} media ${candidates.length === 1 ? "item" : "items"} found.`
+    : result.candidates?.length
+      ? "No detected media matched your scan settings."
+      : "No media detected. If the page has a player, start playback and scan again.");
+  if (filterControl) filterControl.hidden = candidates.length === 0;
   const scannedTabId = tab.id;
   for (const candidate of candidates) {
     const li = document.createElement("li");
+    const source = new URL(candidate.url);
+    const name = filename(source.pathname);
     const label = document.createElement("div");
-    label.textContent = candidate.url;
+    const title = document.createElement("div");
+    title.className = "media-name";
+    title.textContent = name;
+    const site = document.createElement("div");
+    site.className = "media-site";
+    site.textContent = source.hostname;
+    label.append(title, site);
+    resultRows.push({ row: li, searchText: `${name} ${source.hostname}`.toLowerCase() });
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "Send to Cdm";
@@ -98,4 +135,23 @@ async function initRules(): Promise<void> {
 
 void initHeaderCapture();
 void initRules();
-document.querySelector<HTMLButtonElement>("#scan")?.addEventListener("click", () => void scan().catch(() => setStatus("Could not scan this page.")));
+filterInput?.addEventListener("input", updateResultFilter);
+scanButton?.addEventListener("click", async () => {
+  if (scanButton.disabled) return;
+  scanButton.disabled = true;
+  scanButton.textContent = "Scanning…";
+  list?.setAttribute("aria-busy", "true");
+  list?.replaceChildren();
+  resultRows = [];
+  if (filterControl) filterControl.hidden = true;
+  if (filterInput) filterInput.value = "";
+  updateResultFilter();
+  setStatus("Checking this tab for media…");
+  try { await scan(); }
+  catch { setStatus("Could not scan this page."); }
+  finally {
+    list?.setAttribute("aria-busy", "false");
+    scanButton.disabled = false;
+    scanButton.textContent = "Scan this page";
+  }
+});

@@ -64,3 +64,18 @@ cdm batch ./urls.txt
 ```
 
 Put one link per line. Blank lines and lines beginning with `#` are ignored. The full list is validated before any download starts. Downloads run in order; on a failure, previous completed files remain. Retry with only the remaining links to avoid duplicate files.
+
+To keep downloading after an individual transfer fails, use `--continue-on-error`. The CLI reports failed manifest line numbers and exits nonzero if any transfer failed. To retry only lines 4 and 8 in the unchanged manifest:
+
+```sh
+cdm batch ./urls.txt --only-lines 4,8
+```
+
+Line numbers count blank lines and comments. The first occurrence of a duplicate URL is its selectable line. Interrupting a batch still stops immediately instead of moving to the next URL.
+
+Preview a local v1-compatible torrent's name, info hash and file list without
+connecting to a tracker or peer and without creating a download:
+
+```sh
+cdm torrent-inspect ./sample.torrent
+```

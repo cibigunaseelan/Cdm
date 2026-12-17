@@ -32,14 +32,17 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -85,28 +88,30 @@ private enum class DownloadFilter(val label: String) {
     All("All"),
     Active("Active"),
     Done("Done"),
+    Paused("Paused"),
+    Issues("Issues"),
     Torrents("Torrents"),
     Video("Video")
 }
 
 private data class DownloadItem(
     val id: String,
-    val name: String,
+    override val name: String,
     val detail: String,
-    val progress: Float,
+    override val progress: Float,
     val speed: String,
     val kind: DownloadFilter = DownloadFilter.All,
     val complete: Boolean = false,
     val paused: Boolean = false,
     val queued: Boolean = false,
     val failed: Boolean = false,
-    val active: Boolean = false,
+    override val state: QueueState,
     val taskId: Long? = null,
     val torrentId: Int? = null,
     val torrentFileId: Int? = null,
     val videoDownloadId: Long? = null,
     val filePath: String? = null
-)
+) : QueueRow
 
 @Composable
 fun DownloadTheme(content: @Composable () -> Unit) {
@@ -210,6 +215,8 @@ internal fun DownloadHome(
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
     var search by rememberSaveable { mutableStateOf("") }
+    var sort by rememberSaveable { mutableStateOf(QueueSort.Queue) }
+    var sortOpen by remember { mutableStateOf(false) }
     var wifiOnly by rememberSaveable { mutableStateOf(wifiOnlyInitial) }
     var videoMaxHeight by rememberSaveable { mutableStateOf(720) }
     var linkError by rememberSaveable { mutableStateOf<String?>(null) }
@@ -250,8 +257,15 @@ internal fun DownloadHome(
             complete = task.state == DownloadState.COMPLETED,
             paused = task.state == DownloadState.PAUSED,
             queued = task.state == DownloadState.QUEUED,
-            failed = task.state == DownloadState.FAILED,
-            active = task.state == DownloadState.RUNNING || task.state == DownloadState.QUEUED,
+            failed = task.state == DownloadState.FAILED || task.state == DownloadState.CANCELLED,
+            state = when (task.state) {
+                DownloadState.RUNNING -> QueueState.Downloading
+                DownloadState.QUEUED -> QueueState.Waiting
+                DownloadState.PAUSED -> QueueState.Paused
+                DownloadState.COMPLETED -> QueueState.Complete
+                DownloadState.FAILED -> QueueState.Failed
+                DownloadState.CANCELLED -> QueueState.Cancelled
+            },
             taskId = task.id,
             filePath = when (task.state) {
                 DownloadState.COMPLETED -> task.completedFile.absolutePath
@@ -261,7 +275,8 @@ internal fun DownloadHome(
     }
     val torrentItems = torrents.map { torrent ->
         val state = when {
-            torrent.finished -> "Complete · Seeding"
+            torrent.finished && torrent.paused -> "Download complete · Seeding paused"
+            torrent.finished -> "Download complete"
             torrent.paused -> "Paused"
             else -> "Torrent · ${formatBytes(torrent.progressBytes)} of ${formatBytes(torrent.totalBytes)}"
         }
@@ -274,7 +289,11 @@ internal fun DownloadHome(
             kind = DownloadFilter.Torrents,
             complete = torrent.finished,
             paused = torrent.paused,
-            active = !torrent.finished && !torrent.paused,
+            state = when {
+                torrent.paused -> QueueState.Paused
+                torrent.finished -> QueueState.Seeding
+                else -> QueueState.Downloading
+            },
             torrentId = torrent.id,
             torrentFileId = torrent.playableFile?.index,
             filePath = torrent.playableFile?.path
@@ -300,35 +319,43 @@ internal fun DownloadHome(
             paused = paused,
             queued = video.status == VideoDownloadStatus.QUEUED,
             failed = video.status == VideoDownloadStatus.FAILED || video.status == VideoDownloadStatus.CANCELLED,
-            active = video.status == VideoDownloadStatus.RUNNING || video.status == VideoDownloadStatus.QUEUED,
+            state = when (video.status) {
+                VideoDownloadStatus.RUNNING -> QueueState.Downloading
+                VideoDownloadStatus.QUEUED -> QueueState.Waiting
+                VideoDownloadStatus.PAUSED -> QueueState.Paused
+                VideoDownloadStatus.COMPLETED -> QueueState.Complete
+                VideoDownloadStatus.FAILED -> QueueState.Failed
+                VideoDownloadStatus.CANCELLED -> QueueState.Cancelled
+            },
             videoDownloadId = video.id,
             filePath = video.playbackRef
         )
     }
     val allItems = downloadItems + torrentItems + videoItems
+    val queueCounts = allItems.queueCounts()
     val visibleItems = allItems.filter { item ->
         val inFilter = when (selected) {
             DownloadFilter.All -> true
-            DownloadFilter.Active -> item.active
+            DownloadFilter.Active -> item.state.isInProgress()
             DownloadFilter.Done -> item.complete
+            DownloadFilter.Paused -> item.state == QueueState.Paused
+            DownloadFilter.Issues -> item.failed
             DownloadFilter.Torrents, DownloadFilter.Video -> item.kind == selected
         }
         inFilter && (search.isBlank() || item.name.contains(search.trim(), ignoreCase = true))
-    }
+    }.sortQueue(sort)
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         floatingActionButton = {
             if (!showSettings) {
-                FloatingActionButton(
+                ExtendedFloatingActionButton(
                     onClick = { showAddSheet = true },
+                    icon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                    text = { Text("Add download") },
                     containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = Color.White,
-                    shape = CircleShape,
-                    modifier = Modifier.size(56.dp)
-                ) {
-                    Icon(Icons.Rounded.Download, contentDescription = "Add download", modifier = Modifier.size(24.dp))
-                }
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
             }
         }
     ) { insets ->
@@ -351,76 +378,104 @@ internal fun DownloadHome(
                 )
             } else {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Text(
+                        "Downloads",
+                        style = MaterialTheme.typography.headlineSmall,
+                        modifier = Modifier.weight(1f)
+                    )
                     IconButton(onClick = onOpenBrowser) {
-                        Icon(Icons.Rounded.Language, contentDescription = "Open browser", tint = Accent)
+                        Icon(Icons.Rounded.Language, contentDescription = "Open browser")
                     }
                     IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = Accent)
+                        Icon(Icons.Rounded.Settings, contentDescription = "Settings")
                     }
                 }
-                Text("Downloads", style = MaterialTheme.typography.headlineLarge)
-                Text(
-                    "Your files, all in one place.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                if (message != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
-                OutlinedTextField(
-                    value = search,
-                    onValueChange = { search = it },
-                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                    label = { Text("Search downloads") },
-                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                    trailingIcon = {
-                        if (search.isNotEmpty()) {
-                            IconButton(onClick = { search = "" }) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Clear download search")
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp)
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    DownloadFilter.entries.forEach { filter ->
-                        FilterChip(
-                            selected = filter == selected,
-                            onClick = { selected = filter },
-                            label = { Text(filter.label) },
-                            shape = CircleShape
-                        )
-                    }
-                }
-                val sectionTitle = when (selected) {
-                    DownloadFilter.All -> "ALL DOWNLOADS"
-                    DownloadFilter.Active -> "IN PROGRESS"
-                    DownloadFilter.Done -> "COMPLETED"
-                    DownloadFilter.Torrents -> "TORRENTS"
-                    DownloadFilter.Video -> "VIDEO DOWNLOADS"
-                }
-                Text(
-                    sectionTitle,
-                    modifier = Modifier.padding(top = 22.dp, bottom = 8.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 12.sp,
-                    letterSpacing = 0.5.sp,
-                    fontWeight = FontWeight.Medium
-                )
                 androidx.compose.foundation.lazy.LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(bottom = 80.dp)
+                    contentPadding = PaddingValues(bottom = 88.dp)
                 ) {
+                    item {
+                        QueueSummary(queueCounts, allItems.count { it.complete }, onSelect = { selected = it })
+                    }
+                    if (message != null) {
+                        item {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                shape = MaterialTheme.shapes.medium
+                            ) {
+                                Text(
+                                    message,
+                                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        OutlinedTextField(
+                            value = search,
+                            onValueChange = { search = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Search downloads") },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (search.isNotEmpty()) {
+                                    IconButton(onClick = { search = "" }) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Clear download search")
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = MaterialTheme.shapes.medium
+                        )
+                    }
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            DownloadFilter.entries.forEach { filter ->
+                                FilterChip(
+                                    selected = filter == selected,
+                                    onClick = { selected = filter },
+                                    label = { Text(filter.label) },
+                                    shape = CircleShape
+                                )
+                            }
+                        }
+                    }
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                "${selected.label} · ${visibleItems.size}",
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            Box {
+                                TextButton(onClick = { sortOpen = true }) {
+                                    Icon(Icons.Rounded.Sort, contentDescription = "Sort")
+                                    Text(sort.label, modifier = Modifier.padding(start = 4.dp))
+                                }
+                                DropdownMenu(expanded = sortOpen, onDismissRequest = { sortOpen = false }) {
+                                    QueueSort.entries.forEach { option ->
+                                        DropdownMenuItem(
+                                            text = { Text(option.label) },
+                                            onClick = {
+                                                sort = option
+                                                sortOpen = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                     items(visibleItems.size, key = { visibleItems[it].id }) { index ->
                         val item = visibleItems[index]
                         DownloadCard(
@@ -428,8 +483,9 @@ internal fun DownloadHome(
                             onTogglePause = {
                                 item.taskId?.let { if (item.paused || item.queued) onResume(it) else onPause(it) }
                                 item.torrentId?.let { if (item.paused) onResumeTorrent(it) else onPauseTorrent(it) }
-                                item.videoDownloadId?.let { if (item.paused) onResumeVideo(it) else onCancelVideo(it) }
+                                item.videoDownloadId?.let(onResumeVideo)
                             },
+                            onCancelRunningVideo = { item.videoDownloadId?.let(onCancelVideo) },
                             onRemove = {
                                 item.taskId?.let(onCancel)
                                 item.torrentId?.let(onRemoveTorrent)
@@ -443,6 +499,10 @@ internal fun DownloadHome(
                                     )
                                     item.taskId != null && item.filePath != null -> onPlayFile(
                                         item.taskId,
+                                        item.filePath
+                                    )
+                                    item.videoDownloadId != null && item.filePath != null -> onPlayFile(
+                                        item.videoDownloadId,
                                         item.filePath
                                     )
                                 }
@@ -516,6 +576,40 @@ internal fun DownloadHome(
 }
 
 @Composable
+private fun QueueSummary(counts: Map<QueueState, Int>, completed: Int, onSelect: (DownloadFilter) -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        shape = RoundedCornerShape(20.dp)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+            Text("Queue overview", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val active = (counts[QueueState.Downloading] ?: 0) + (counts[QueueState.Waiting] ?: 0)
+                listOf(
+                    DownloadFilter.Active to active,
+                    DownloadFilter.Paused to (counts[QueueState.Paused] ?: 0),
+                    DownloadFilter.Done to completed
+                ).forEach { (filter, count) ->
+                    Surface(
+                        onClick = { onSelect(filter) },
+                        color = MaterialTheme.colorScheme.surface,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 56.dp)
+                    ) {
+                        Column(Modifier.padding(8.dp)) {
+                            Text(count.toString(), style = MaterialTheme.typography.headlineSmall)
+                            Text(filter.label, style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun EmptyDownloads(filter: DownloadFilter, searching: Boolean) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -550,7 +644,13 @@ private fun EmptyDownloads(filter: DownloadFilter, searching: Boolean) {
 }
 
 @Composable
-private fun DownloadCard(item: DownloadItem, onTogglePause: () -> Unit, onRemove: () -> Unit, onOpen: () -> Unit) {
+private fun DownloadCard(
+    item: DownloadItem,
+    onTogglePause: () -> Unit,
+    onCancelRunningVideo: () -> Unit,
+    onRemove: () -> Unit,
+    onOpen: () -> Unit
+) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(22.dp),
@@ -580,17 +680,23 @@ private fun DownloadCard(item: DownloadItem, onTogglePause: () -> Unit, onRemove
                         maxLines = 2
                     )
                 }
-                val removeOrCancel = item.complete || item.failed || (item.videoDownloadId != null && !item.paused)
-                IconButton(onClick = if (removeOrCancel) onRemove else onTogglePause) {
+                val finished = item.complete || item.failed
+                val cancelVideo = item.videoDownloadId != null && item.state == QueueState.Downloading
+                val onAction = when {
+                    finished -> onRemove
+                    cancelVideo -> onCancelRunningVideo
+                    else -> onTogglePause
+                }
+                IconButton(onClick = onAction) {
                     Icon(
                         when {
-                            removeOrCancel -> Icons.Rounded.Close
+                            finished || cancelVideo -> Icons.Rounded.Close
                             item.paused -> Icons.Rounded.PlayArrow
                             else -> Icons.Rounded.Pause
                         },
                         contentDescription = when {
                             item.complete || item.failed -> "Remove download"
-                            item.videoDownloadId != null && !item.paused -> "Cancel video download"
+                            cancelVideo -> "Cancel video download"
                             item.paused -> "Resume download"
                             else -> "Pause download"
                         },
@@ -598,11 +704,16 @@ private fun DownloadCard(item: DownloadItem, onTogglePause: () -> Unit, onRemove
                     )
                 }
             }
+            val statusColor = when {
+                item.failed -> MaterialTheme.colorScheme.error
+                item.state.isFinished() -> Good
+                else -> MaterialTheme.colorScheme.primary
+            }
             Spacer(Modifier.height(12.dp))
             LinearProgressIndicator(
                 progress = { item.progress },
                 modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape),
-                color = if (item.complete) Good else Accent,
+                color = statusColor,
                 trackColor = MaterialTheme.colorScheme.surfaceVariant
             )
             Row(
@@ -610,17 +721,12 @@ private fun DownloadCard(item: DownloadItem, onTogglePause: () -> Unit, onRemove
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
-                    when {
-                        item.complete -> "Complete"
-                        item.queued -> "Queued"
-                        item.paused -> "Paused · ${(item.progress * 100).toInt()}%"
-                        else -> "${(item.progress * 100).toInt()}%"
-                    },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    "${item.state.label} · ${(item.progress * 100).toInt()}%",
+                    color = statusColor,
                     style = MaterialTheme.typography.labelMedium
                 )
                 Text(
-                    if (item.paused) "Paused" else item.speed,
+                    if (item.state == QueueState.Downloading) item.speed else "",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.labelMedium
                 )
