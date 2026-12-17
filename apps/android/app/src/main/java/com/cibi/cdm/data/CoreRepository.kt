@@ -10,6 +10,7 @@ import com.cibi.cdm.bridge.NativeCore
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,6 +29,7 @@ class CoreRepository(context: Context) {
     private val preferences = appContext.getSharedPreferences("cdm-android", Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startMutex = Mutex()
+    private val batchMutex = Mutex()
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     private val _torrents = MutableStateFlow<List<TorrentEntry>>(emptyList())
     private val _videoDownloads = MutableStateFlow<List<VideoDownload>>(loadVideoDownloads())
@@ -91,24 +93,64 @@ class CoreRepository(context: Context) {
         scope.launch {
             runCatching {
                 checkReady()
-                val trimmedUrl = url.trim()
-                if (Uri.parse(trimmedUrl).lastPathSegment?.endsWith(".torrent", ignoreCase = true) == true) {
-                    addTorrentSource(JSONObject().put("type", "url").put("url", trimmedUrl), wifiOnly)
-                    return@runCatching
-                }
-                val pausedForNetwork = wifiOnly && !isWifiConnected()
-                val add = JSONObject()
-                    .put("url", trimmedUrl)
-                    .put("dest_dir", outputDirectory)
-                    .put("filename", filename ?: JSONObject.NULL)
-                    .put("paused", pausedForNetwork)
-                add.put("type", "add")
-                val added = request(add).getJSONObject("value")
-                if (pausedForNetwork) recordPausedTask(added.getLong("id"))
-                refreshTasks()
-                _message.value = null
+                queueUrl(url, wifiOnly, filename)
             }.onFailure { _message.value = it.message ?: "Could not add this link." }
         }
+    }
+
+    internal fun addLinks(links: List<DownloadLink>, wifiOnly: Boolean) {
+        scope.launch {
+            batchMutex.withLock {
+                if (!_ready.value) {
+                    _message.value = "The download engine is not ready. Try adding the links again."
+                    return@withLock
+                }
+                val failed = mutableListOf<Int>()
+                for (link in links) {
+                    try {
+                        when (link.kind) {
+                            DownloadLinkKind.WEB -> queueUrl(link.value, wifiOnly)
+                            DownloadLinkKind.MAGNET -> queueMagnet(link.value, wifiOnly)
+                            DownloadLinkKind.CONTENT -> queueTorrentFile(Uri.parse(link.value), wifiOnly)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (links.size == 1) {
+                            _message.value = error.message ?: "Could not add this link."
+                            return@withLock
+                        }
+                        failed.add(link.line)
+                    }
+                }
+                if (links.size > 1) {
+                    _message.value = if (failed.isEmpty()) {
+                        "${links.size} links added."
+                    } else {
+                        "${links.size - failed.size} of ${links.size} links added. Not added: lines ${failed.joinToString()}."
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun queueUrl(url: String, wifiOnly: Boolean, filename: String? = null) {
+        val trimmedUrl = url.trim()
+        if (Uri.parse(trimmedUrl).lastPathSegment?.endsWith(".torrent", ignoreCase = true) == true) {
+            addTorrentSource(JSONObject().put("type", "url").put("url", trimmedUrl), wifiOnly)
+            return
+        }
+        val pausedForNetwork = wifiOnly && !isWifiConnected()
+        val add = JSONObject()
+            .put("url", trimmedUrl)
+            .put("dest_dir", outputDirectory)
+            .put("filename", filename ?: JSONObject.NULL)
+            .put("paused", pausedForNetwork)
+            .put("type", "add")
+        val added = request(add).getJSONObject("value")
+        if (pausedForNetwork) recordPausedTask(added.getLong("id"))
+        refreshTasks()
+        _message.value = null
     }
 
     fun addVideoSite(url: String, wifiOnly: Boolean, maxHeight: Int) {
@@ -343,30 +385,23 @@ class CoreRepository(context: Context) {
         preferences.edit().putString(KEY_VIDEO_DOWNLOADS, json.toString()).apply()
     }
 
-    fun addMagnet(uri: String, wifiOnly: Boolean) {
-        scope.launch {
-            runCatching {
-                checkReady()
-                val source = JSONObject().put("type", "magnet").put("uri", uri)
-                addTorrentSource(source, wifiOnly)
-            }.onFailure { _message.value = it.message ?: "Could not add this magnet." }
-        }
+    private suspend fun queueMagnet(uri: String, wifiOnly: Boolean) {
+        val source = JSONObject().put("type", "magnet").put("uri", uri)
+        addTorrentSource(source, wifiOnly)
     }
 
-    fun addTorrentFile(uri: Uri, wifiOnly: Boolean) {
-        scope.launch {
-            runCatching {
-                checkReady()
-                val bytes = withContext(Dispatchers.IO) {
-                    appContext.contentResolver.openInputStream(uri)?.use { stream -> stream.readBytes() }
-                        ?: error("Could not read this torrent file.")
-                }
-                require(bytes.size <= 8 * 1024 * 1024) { "Torrent file is larger than the 8 MB limit." }
-                val metadata = appContext.filesDir.resolve("torrent-metadata").apply { mkdirs() }
-                val torrentFile = metadata.resolve("${java.util.UUID.randomUUID()}.torrent")
-                withContext(Dispatchers.IO) { torrentFile.writeBytes(bytes) }
-                addTorrentSource(JSONObject().put("type", "file").put("path", torrentFile.absolutePath), wifiOnly)
-            }.onFailure { _message.value = it.message ?: "Could not open this torrent file." }
+    private suspend fun queueTorrentFile(uri: Uri, wifiOnly: Boolean) {
+        val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readTorrentMetadata() }
+            ?: error("Could not read this torrent file.")
+        val metadata = appContext.filesDir.resolve("torrent-metadata").apply { mkdirs() }
+        val torrentFile = metadata.resolve("${java.util.UUID.randomUUID()}.torrent")
+        try {
+            torrentFile.writeBytes(bytes)
+            addTorrentSource(JSONObject().put("type", "file").put("path", torrentFile.absolutePath), wifiOnly)
+        } catch (error: Exception) {
+            // Keep metadata if the core accepted the torrent before refresh/pause failed.
+            if (torrentSourcesById.values.none { it.contains(torrentFile.name) }) torrentFile.delete()
+            throw error
         }
     }
 

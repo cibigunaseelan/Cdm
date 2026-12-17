@@ -137,4 +137,5 @@ dependencies {
     add("videoImplementation", "dev.ffmpegkit-maintained:yt-dlp-android:2.0.2")
     add("videoImplementation", "dev.ffmpegkit-maintained:ffmpeg-kit-full:8.1.7")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
 }

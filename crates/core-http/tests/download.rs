@@ -7,7 +7,9 @@ use core_http::net::{NetOptions, ProxyConfig, Secret};
 use core_http::state::{load, save, state_path};
 use sha2::{Digest, Sha256};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -295,6 +297,72 @@ async fn disk_full_pauses_cleanly_and_resumes_after_space_is_freed() {
 }
 
 // ---------- #10 resume ----------
+
+#[tokio::test]
+async fn pause_interrupts_a_probe_waiting_for_response_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+    let o = opts(dir.path());
+    let cancel = o.cancel.clone();
+    let task = tokio::spawn(async move { download(&url, o).await });
+
+    // Keep the accepted connection open without sending response headers.
+    let (_waiting_socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .expect("probe made a connection")
+        .unwrap();
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("pause must not wait for HTTP response headers")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Paused));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn pause_interrupts_a_stalled_body_for_ranged_and_single_stream_downloads() {
+    let _serial = serial().await;
+    for ranged in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config::new(4 * MB).throttle(1);
+        let s = TestServer::start(if ranged { cfg } else { cfg.ignore_ranges() }).await;
+        let mut o = opts(dir.path());
+        o.connections = 1;
+        o.adaptive = false;
+        let cancel = o.cancel.clone();
+        let url = s.url();
+        let task = tokio::spawn(async move { download(&url, o).await });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !s
+                .requests()
+                .iter()
+                .any(|req| req.method == "GET" && req.range.as_deref() != Some("bytes=0-0"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("actual download request follows the probe");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("pause must not wait for the next body chunk")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, Outcome::Paused));
+        assert!(!dir.path().join("file.bin").exists());
+        if ranged {
+            let part = dir.path().join("file.bin.cdmpart");
+            let saved = load(&state_path(&part)).expect("ranged pause saves state");
+            assert!(saved.ranges.iter().any(|r| r.pos > r.start));
+        }
+    }
+}
 
 /// Run until `fraction` of the file is done, then pause.
 async fn pause_midway(url: &str, mut o: Options, size: u64, fraction: f64) -> Outcome {

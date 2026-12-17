@@ -2,7 +2,6 @@
 
 package com.cibi.cdm.ui
 
-import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -10,6 +9,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,8 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -32,6 +30,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -39,6 +38,7 @@ import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,9 +66,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.cibi.cdm.data.DownloadInput
+import com.cibi.cdm.data.DownloadLink
+import com.cibi.cdm.data.DownloadLinkKind
 import com.cibi.cdm.data.DownloadState
 import com.cibi.cdm.data.DownloadTask
 import com.cibi.cdm.data.TorrentEntry
@@ -171,7 +173,7 @@ fun DownloadTheme(content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DownloadHome(
+internal fun DownloadHome(
     sharedLink: String? = null,
     tasks: List<DownloadTask> = emptyList(),
     torrents: List<TorrentEntry> = emptyList(),
@@ -181,12 +183,11 @@ fun DownloadHome(
     ffmpegEngineVersion: String = "not-included",
     videoEngineUpdate: String? = null,
     message: String? = null,
+    queueReady: Boolean = true,
     wifiOnlyInitial: Boolean = false,
     folderLabel: String = "App downloads",
-    onAddUrl: (String, Boolean) -> Unit = { _, _ -> },
-    onAddMagnet: (String, Boolean) -> Unit = { _, _ -> },
+    onAddLinks: (List<DownloadLink>, Boolean) -> Unit = { _, _ -> },
     onAddVideoUrl: (String, Boolean, Int) -> Unit = { _, _, _ -> },
-    onAddTorrentFile: (Uri, Boolean) -> Unit = { _, _ -> },
     onPause: (Long) -> Unit = {},
     onResume: (Long) -> Unit = {},
     onCancel: (Long) -> Unit = {},
@@ -208,6 +209,7 @@ fun DownloadHome(
     var showAddSheet by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
+    var search by rememberSaveable { mutableStateOf("") }
     var wifiOnly by rememberSaveable { mutableStateOf(wifiOnlyInitial) }
     var videoMaxHeight by rememberSaveable { mutableStateOf(720) }
     var linkError by rememberSaveable { mutableStateOf<String?>(null) }
@@ -305,12 +307,13 @@ fun DownloadHome(
     }
     val allItems = downloadItems + torrentItems + videoItems
     val visibleItems = allItems.filter { item ->
-        when (selected) {
+        val inFilter = when (selected) {
             DownloadFilter.All -> true
             DownloadFilter.Active -> item.active
             DownloadFilter.Done -> item.complete
             DownloadFilter.Torrents, DownloadFilter.Video -> item.kind == selected
         }
+        inFilter && (search.isBlank() || item.name.contains(search.trim(), ignoreCase = true))
     }
 
     Scaffold(
@@ -369,31 +372,39 @@ fun DownloadHome(
                     Spacer(Modifier.height(8.dp))
                     Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
-                Spacer(Modifier.height(18.dp))
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    label = { Text("Search downloads") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (search.isNotEmpty()) {
+                            IconButton(onClick = { search = "" }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear download search")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp)
+                )
+                Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
                     DownloadFilter.entries.forEach { filter ->
-                        val active = filter == selected
-                        AssistChip(
+                        FilterChip(
+                            selected = filter == selected,
                             onClick = { selected = filter },
                             label = { Text(filter.label) },
-                            shape = CircleShape,
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = if (active) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.surface
-                                },
-                                labelColor = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
-                            ),
-                            border = null
+                            shape = CircleShape
                         )
                     }
                 }
                 val sectionTitle = when (selected) {
-                    DownloadFilter.All, DownloadFilter.Active -> "IN PROGRESS"
+                    DownloadFilter.All -> "ALL DOWNLOADS"
+                    DownloadFilter.Active -> "IN PROGRESS"
                     DownloadFilter.Done -> "COMPLETED"
                     DownloadFilter.Torrents -> "TORRENTS"
                     DownloadFilter.Video -> "VIDEO DOWNLOADS"
@@ -406,7 +417,10 @@ fun DownloadHome(
                     letterSpacing = 0.5.sp,
                     fontWeight = FontWeight.Medium
                 )
-                androidx.compose.foundation.lazy.LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                androidx.compose.foundation.lazy.LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    contentPadding = PaddingValues(bottom = 80.dp)
+                ) {
                     items(visibleItems.size, key = { visibleItems[it].id }) { index ->
                         val item = visibleItems[index]
                         DownloadCard(
@@ -436,7 +450,7 @@ fun DownloadHome(
                         )
                     }
                     if (visibleItems.isEmpty()) {
-                        item { EmptyDownloads(selected) }
+                        item { EmptyDownloads(selected, search.isNotBlank()) }
                     }
                     item {
                         Spacer(Modifier.height(8.dp))
@@ -456,6 +470,7 @@ fun DownloadHome(
         AddDownloadSheet(
             link = link,
             error = linkError,
+            queueReady = queueReady,
             wifiOnly = wifiOnly,
             folderLabel = folderLabel,
             videoSitesEnabled = videoSitesEnabled,
@@ -474,35 +489,26 @@ fun DownloadHome(
                 linkError = null
             },
             onAdd = {
-                val normalized = link.trim()
-                val valid =
-                    normalized.startsWith("https://") || normalized.startsWith("http://") ||
-                        normalized.startsWith("magnet:") ||
-                        normalized.startsWith("content://")
-                if (!valid) {
-                    linkError = "Enter an http, https, or magnet link."
-                } else {
-                    when {
-                        normalized.startsWith("magnet:") -> onAddMagnet(normalized, wifiOnly)
-                        normalized.startsWith("content://") -> onAddTorrentFile(Uri.parse(normalized), wifiOnly)
-                        else -> onAddUrl(normalized, wifiOnly)
-                    }
+                runCatching { DownloadInput.parse(link) }.onSuccess { links ->
+                    onAddLinks(links, wifiOnly)
                     selected = DownloadFilter.All
+                    search = ""
                     link = ""
                     showAddSheet = false
                     linkError = null
-                }
+                }.onFailure { linkError = it.message }
             },
             onAddVideo = {
-                val normalized = link.trim()
-                if (normalized.startsWith("http://") || normalized.startsWith("https://")) {
-                    onAddVideoUrl(normalized, wifiOnly, videoMaxHeight)
+                val video = runCatching { DownloadInput.parse(link).singleOrNull() }.getOrNull()
+                if (video?.kind == DownloadLinkKind.WEB && link.lineSequence().count { it.isNotBlank() } == 1) {
+                    onAddVideoUrl(video.value, wifiOnly, videoMaxHeight)
                     selected = DownloadFilter.Video
+                    search = ""
                     link = ""
                     showAddSheet = false
                     linkError = null
                 } else {
-                    linkError = "Enter an http or https video page link."
+                    linkError = "Enter one http or https video page link."
                 }
             }
         )
@@ -510,7 +516,7 @@ fun DownloadHome(
 }
 
 @Composable
-private fun EmptyDownloads(filter: DownloadFilter) {
+private fun EmptyDownloads(filter: DownloadFilter, searching: Boolean) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(22.dp),
@@ -523,17 +529,19 @@ private fun EmptyDownloads(filter: DownloadFilter) {
             Icon(Icons.Rounded.Download, contentDescription = null, tint = Accent, modifier = Modifier.size(28.dp))
             Spacer(Modifier.height(10.dp))
             Text(
-                if (filter ==
-                    DownloadFilter.Done
-                ) {
-                    "Nothing finished yet"
-                } else {
-                    "No downloads here"
+                when {
+                    searching -> "No matching downloads"
+                    filter == DownloadFilter.Done -> "Nothing finished yet"
+                    else -> "No downloads here"
                 },
                 style = MaterialTheme.typography.titleMedium
             )
             Text(
-                "Tap + or share a link to add one.",
+                if (searching) {
+                    "Try a different file name or clear the search."
+                } else {
+                    "Tap Add download or share a link."
+                },
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium
             )
@@ -626,6 +634,7 @@ private fun DownloadCard(item: DownloadItem, onTogglePause: () -> Unit, onRemove
 private fun AddDownloadSheet(
     link: String,
     error: String?,
+    queueReady: Boolean,
     wifiOnly: Boolean,
     folderLabel: String,
     videoSitesEnabled: Boolean,
@@ -639,7 +648,8 @@ private fun AddDownloadSheet(
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.background) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 18.dp),
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp).padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -648,9 +658,9 @@ private fun AddDownloadSheet(
                 Spacer(Modifier.size(64.dp))
             }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Paste a link", style = MaterialTheme.typography.headlineSmall)
+                Text("Paste download links", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    "Direct files, magnets, and supported video links.",
+                    "Paste up to 50 direct links or magnets, one per line.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -661,12 +671,10 @@ private fun AddDownloadSheet(
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 2,
                 maxLines = 4,
-                label = { Text("Link") },
+                label = { Text("Links") },
                 placeholder = { Text("https://example.com/file.zip") },
                 isError = error != null,
                 supportingText = error?.let { message -> ({ Text(message) }) },
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { onAdd() }),
                 shape = RoundedCornerShape(14.dp)
             )
             if (videoSitesEnabled) {
@@ -745,11 +753,16 @@ private fun AddDownloadSheet(
             }
             Button(
                 onClick = onAdd,
-                enabled = link.isNotBlank(),
+                enabled = queueReady && link.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().height(52.dp),
                 shape = RoundedCornerShape(16.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Accent)
-            ) { Text("Add to downloads", style = MaterialTheme.typography.labelLarge) }
+            ) {
+                Text(
+                    if (queueReady) "Add to downloads" else "Starting download engine…",
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
             if (videoSitesEnabled) {
                 TextButton(onClick = onAddVideo, modifier = Modifier.fillMaxWidth()) {
                     Text("Download video site link")

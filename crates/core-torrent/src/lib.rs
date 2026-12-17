@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 /// Crate name, used by the smoke test.
 pub const CRATE: &str = "core-torrent";
 
+const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
+
 pub mod nat_pmp;
 
 /// Network behavior for a torrent session.
@@ -90,6 +92,28 @@ pub struct TorrentFile {
     pub size: u64,
 }
 
+/// Validated metainfo that can be reviewed before queuing a download. When this
+/// value is added, its metainfo is reused without resolving the source again.
+pub struct PreparedTorrent {
+    metadata: ListOnlyResponse,
+    files: Vec<TorrentFile>,
+    initial_peers: Vec<SocketAddr>,
+}
+
+impl PreparedTorrent {
+    pub fn info_hash(&self) -> String {
+        hex::encode(self.metadata.info_hash.0)
+    }
+
+    pub fn files(&self) -> &[TorrentFile] {
+        &self.files
+    }
+
+    pub fn selected_files(&self) -> Option<&[usize]> {
+        self.metadata.only_files.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentInfo {
     pub id: usize,
@@ -118,6 +142,8 @@ pub enum Error {
     UnsafePath(PathBuf),
     #[error("torrent metadata has not arrived yet")]
     MetadataPending,
+    #[error("timed out resolving torrent metadata")]
+    MetadataTimeout,
 }
 
 /// One isolated librqbit session and its managed torrents.
@@ -212,108 +238,149 @@ impl TorrentManager {
         }))
     }
 
+    /// Retrieve metadata without creating a job or any files in the download target.
+    pub async fn prepare(
+        &self,
+        source: TorrentSource,
+        initial_peers: Vec<SocketAddr>,
+    ) -> Result<PreparedTorrent, Error> {
+        self.prepare_with_selection(source, initial_peers, None)
+            .await
+    }
+
+    async fn prepare_with_selection(
+        &self,
+        source: TorrentSource,
+        initial_peers: Vec<SocketAddr>,
+        only_files: Option<Vec<usize>>,
+    ) -> Result<PreparedTorrent, Error> {
+        let resolve = async {
+            let add = match source {
+                TorrentSource::Magnet(magnet) => {
+                    let parsed = librqbit::Magnet::parse(&magnet)
+                        .map_err(|e| Error::InvalidSource(e.to_string()))?;
+                    if parsed.as_id20().is_none() {
+                        return Err(Error::InvalidSource(
+                            "v2-only torrents are not supported; use a v1 or hybrid magnet".into(),
+                        ));
+                    }
+                    AddTorrent::from_url(magnet)
+                }
+                TorrentSource::Url(url) => {
+                    let parsed =
+                        url::Url::parse(&url).map_err(|e| Error::InvalidSource(e.to_string()))?;
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        return Err(Error::InvalidSource(
+                            "torrent URL must use HTTP or HTTPS".into(),
+                        ));
+                    }
+                    AddTorrent::from_url(url)
+                }
+                TorrentSource::File(path) => {
+                    AddTorrent::from_bytes(tokio::fs::read(path).await.map_err(engine_err)?)
+                }
+                TorrentSource::Bytes(bytes) => AddTorrent::from_bytes(bytes),
+            };
+            let response = self
+                .session
+                .add_torrent(
+                    add,
+                    Some(AddTorrentOptions {
+                        list_only: true,
+                        only_files,
+                        output_folder: Some(self.output_dir.to_string_lossy().into_owned()),
+                        initial_peers: (!initial_peers.is_empty()).then(|| initial_peers.clone()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .map_err(engine_err)?;
+            let AddTorrentResponse::ListOnly(metadata) = response else {
+                return Err(Error::Engine(
+                    "metadata preflight returned an unexpected response".into(),
+                ));
+            };
+            let files = validate_metadata(&metadata)?;
+            Ok(PreparedTorrent {
+                metadata,
+                files,
+                initial_peers,
+            })
+        };
+        tokio::time::timeout(METADATA_TIMEOUT, resolve)
+            .await
+            .map_err(|_| Error::MetadataTimeout)?
+    }
+
     /// Add a magnet, HTTP(S) torrent URL, local torrent file, or raw metainfo bytes.
     pub async fn add(
         self: &Arc<Self>,
         source: TorrentSource,
         options: AddOptions,
     ) -> Result<TorrentInfo, Error> {
-        if options
-            .seed_ratio
-            .is_some_and(|v| !v.is_finite() || v < 0.0)
+        validate_add_options(&options)?;
+        let prepared = self
+            .prepare_with_selection(
+                source,
+                options.initial_peers.clone(),
+                options.only_files.clone(),
+            )
+            .await?;
+        self.add_prepared(prepared, options).await
+    }
+
+    /// Queue the exact metadata snapshot that was reviewed, with the chosen files.
+    pub async fn add_prepared(
+        self: &Arc<Self>,
+        prepared: PreparedTorrent,
+        options: AddOptions,
+    ) -> Result<TorrentInfo, Error> {
+        validate_add_options(&options)?;
+        let PreparedTorrent {
+            metadata,
+            files,
+            initial_peers,
+        } = prepared;
+        let only_files = options.only_files.or(metadata.only_files);
+        if let Some(index) = only_files
+            .iter()
+            .flatten()
+            .find(|&&index| index >= files.len())
         {
-            return Err(Error::InvalidSelection(
-                "seed ratio must be a finite non-negative number".into(),
-            ));
+            return Err(Error::InvalidSelection(format!(
+                "file index {index} is out of range"
+            )));
         }
-        let (preflight_add, add) = match source {
-            TorrentSource::Magnet(magnet) => {
-                let parsed = librqbit::Magnet::parse(&magnet)
-                    .map_err(|e| Error::InvalidSource(e.to_string()))?;
-                if parsed.as_id20().is_none() {
-                    return Err(Error::InvalidSource(
-                        "v2-only torrents are not supported; use a v1 or hybrid magnet".into(),
-                    ));
-                }
-                (
-                    AddTorrent::from_url(magnet.clone()),
-                    AddTorrent::from_url(magnet),
-                )
-            }
-            TorrentSource::Url(url) => {
-                let parsed =
-                    url::Url::parse(&url).map_err(|e| Error::InvalidSource(e.to_string()))?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    return Err(Error::InvalidSource(
-                        "torrent URL must use HTTP or HTTPS".into(),
-                    ));
-                }
-                (AddTorrent::from_url(url.clone()), AddTorrent::from_url(url))
-            }
-            TorrentSource::File(path) => {
-                let bytes = tokio::fs::read(path).await.map_err(engine_err)?;
-                (
-                    AddTorrent::from_bytes(bytes.clone()),
-                    AddTorrent::from_bytes(bytes),
-                )
-            }
-            TorrentSource::Bytes(bytes) => (
-                AddTorrent::from_bytes(bytes.clone()),
-                AddTorrent::from_bytes(bytes),
-            ),
-        };
-        if let Some(selection) = &options.only_files {
-            if selection.is_empty() {
-                return Err(Error::InvalidSelection("select at least one file".into()));
-            }
-            let unique: HashSet<_> = selection.iter().copied().collect();
-            if unique.len() != selection.len() {
-                return Err(Error::InvalidSelection("duplicate file index".into()));
-            }
-        }
-        let mut opts = AddTorrentOptions {
-            output_folder: Some(
-                options
-                    .output_dir
-                    .clone()
-                    .unwrap_or_else(|| self.output_dir.clone())
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            overwrite: options.overwrite,
-            only_files: options.only_files.clone(),
-            ratelimits: librqbit::limits::LimitsConfig {
-                download_bps: options.download_limit_bps.and_then(NonZeroU32::new),
-                ..Default::default()
-            },
-            initial_peers: (!options.initial_peers.is_empty())
-                .then_some(options.initial_peers.clone()),
-            ..Default::default()
-        };
-        if let Some(dir) = &opts.output_folder {
-            tokio::fs::create_dir_all(dir).await.map_err(engine_err)?;
-        }
-        let mut preflight = AddTorrentOptions {
-            list_only: true,
-            only_files: options.only_files.clone(),
-            initial_peers: (!options.initial_peers.is_empty())
-                .then_some(options.initial_peers.clone()),
-            ..Default::default()
-        };
-        let metadata = self
-            .session
-            .add_torrent(preflight_add, Some(std::mem::take(&mut preflight)))
+        let mut seen = HashSet::new();
+        let peers: Vec<_> = options
+            .initial_peers
+            .into_iter()
+            .chain(initial_peers)
+            .chain(metadata.seen_peers)
+            .filter(|peer| seen.insert(*peer))
+            .collect();
+        let output_dir = options
+            .output_dir
+            .unwrap_or_else(|| self.output_dir.clone());
+        tokio::fs::create_dir_all(&output_dir)
             .await
             .map_err(engine_err)?;
-        let AddTorrentResponse::ListOnly(metadata) = metadata else {
-            return Err(Error::Engine(
-                "metadata preflight returned an unexpected response".into(),
-            ));
-        };
-        validate_metadata(&metadata)?;
         let response = self
             .session
-            .add_torrent(add, Some(std::mem::take(&mut opts)))
+            .add_torrent(
+                AddTorrent::from_bytes(metadata.torrent_bytes),
+                Some(AddTorrentOptions {
+                    output_folder: Some(output_dir.to_string_lossy().into_owned()),
+                    overwrite: options.overwrite,
+                    only_files,
+                    ratelimits: librqbit::limits::LimitsConfig {
+                        download_bps: options.download_limit_bps.and_then(NonZeroU32::new),
+                        ..Default::default()
+                    },
+                    initial_peers: (!peers.is_empty()).then_some(peers),
+                    ..Default::default()
+                }),
+            )
             .await
             .map_err(engine_err)?;
         let handle = match response {
@@ -592,8 +659,30 @@ fn validate_metadata_paths(handle: &Arc<ManagedTorrent>) -> Result<(), Error> {
     }
 }
 
-fn validate_metadata(metadata: &ListOnlyResponse) -> Result<(), Error> {
-    for file in metadata.info.iter_file_details() {
+fn validate_add_options(options: &AddOptions) -> Result<(), Error> {
+    if options
+        .seed_ratio
+        .is_some_and(|v| !v.is_finite() || v < 0.0)
+    {
+        return Err(Error::InvalidSelection(
+            "seed ratio must be a finite non-negative number".into(),
+        ));
+    }
+    if let Some(selection) = &options.only_files {
+        if selection.is_empty() {
+            return Err(Error::InvalidSelection("select at least one file".into()));
+        }
+        let unique: HashSet<_> = selection.iter().copied().collect();
+        if unique.len() != selection.len() {
+            return Err(Error::InvalidSelection("duplicate file index".into()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_metadata(metadata: &ListOnlyResponse) -> Result<Vec<TorrentFile>, Error> {
+    let mut files = Vec::new();
+    for (index, file) in metadata.info.iter_file_details().enumerate() {
         let path = file.filename.to_pathbuf();
         if file.attrs().symlink
             || path.as_os_str().is_empty()
@@ -606,8 +695,13 @@ fn validate_metadata(metadata: &ListOnlyResponse) -> Result<(), Error> {
         {
             return Err(Error::UnsafePath(path));
         }
+        files.push(TorrentFile {
+            index,
+            path,
+            size: file.len,
+        });
     }
-    Ok(())
+    Ok(files)
 }
 
 fn is_reserved_windows_name(s: &std::ffi::OsStr) -> bool {
@@ -683,12 +777,160 @@ mod tests {
         }
     }
 
+    async fn legal_fixture(dir: &Path) -> Vec<u8> {
+        let path = dir.join("fixture.bin");
+        tokio::fs::write(&path, b"CDM test payload").await.unwrap();
+        librqbit::create_torrent(
+            &path,
+            librqbit::CreateTorrentOptions {
+                name: Some("fixture.bin"),
+                trackers: vec![],
+                piece_length: Some(16 * 1024),
+            },
+            &librqbit::spawn_utils::BlockingSpawner::new(1),
+        )
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap()
+        .to_vec()
+    }
+
+    async fn manager_at(dir: &Path) -> Arc<TorrentManager> {
+        let mut config = TorrentConfig::new(dir.join("downloads"));
+        config.dht = false;
+        config.utp = false;
+        TorrentManager::new(config).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn prepare_reviews_files_without_registering_or_creating_download_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = legal_fixture(dir.path()).await;
+        let manager = manager_at(dir.path()).await;
+        let prepared = manager
+            .prepare(TorrentSource::Bytes(bytes), vec![])
+            .await
+            .unwrap();
+        assert_eq!(prepared.files().len(), 1);
+        assert_eq!(prepared.files()[0].path, PathBuf::from("fixture.bin"));
+        assert_eq!(prepared.files()[0].size, 16);
+        let hash = prepared.info_hash();
+        assert_eq!(hash.len(), 40);
+        assert!(manager.list().unwrap().is_empty());
+        assert!(!dir.path().join("downloads/fixture.bin").exists());
+
+        let added = manager
+            .add_prepared(
+                prepared,
+                AddOptions {
+                    only_files: Some(vec![0]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(added.info_hash, hash);
+        assert_eq!(added.selected_files, Some(vec![0]));
+    }
+
+    #[tokio::test]
+    async fn invalid_metainfo_does_not_create_the_custom_output_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_at(dir.path()).await;
+        let output_dir = dir.path().join("custom");
+        let result = manager
+            .add(
+                TorrentSource::Bytes(vec![1, 2, 3]),
+                AddOptions {
+                    output_dir: Some(output_dir.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(!output_dir.exists());
+        assert!(manager.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn adding_an_http_torrent_uses_the_one_available_metadata_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = legal_fixture(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // This fixture represents a one-time download link.
+            drop(listener);
+            let mut request = [0u8; 1024];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len(),
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        });
+
+        let manager = manager_at(dir.path()).await;
+        let added = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.add(
+                TorrentSource::Url(format!("http://{addr}/fixture.torrent")),
+                AddOptions::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(added.files.len(), 1);
+        assert_eq!(added.files[0].path, PathBuf::from("fixture.bin"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_metadata_response_has_a_deadline() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_at(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            assert_ne!(socket.read(&mut request).await.unwrap(), 0);
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let worker = manager.clone();
+        let preflight = tokio::spawn(async move {
+            worker
+                .prepare(
+                    TorrentSource::Url(format!("http://{addr}/fixture.torrent")),
+                    vec![],
+                )
+                .await
+        });
+        waiting.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(METADATA_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(matches!(
+            preflight.await.unwrap(),
+            Err(Error::MetadataTimeout)
+        ));
+        assert!(manager.list().unwrap().is_empty());
+        server.abort();
+    }
+
     #[tokio::test]
     async fn rejects_v2_only_magnets_and_bad_sources() {
         let dir = tempfile::tempdir().unwrap();
-        let manager = TorrentManager::new(TorrentConfig::new(dir.path()))
-            .await
-            .unwrap();
+        let manager = manager_at(dir.path()).await;
         assert!(matches!(
             manager
                 .add(

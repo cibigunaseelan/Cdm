@@ -1,7 +1,7 @@
 import { defaultRules, normalizeCandidates, sanitizeRules, type MediaCandidate } from "./rules";
 import browser from "webextension-polyfill";
 
-type AddMessage = { type: "ADD_MEDIA"; candidate: MediaCandidate; pageUrl: string; title: string; bypass?: boolean; tabId?: number };
+type AddMessage = { type: "ADD_MEDIA"; candidate: MediaCandidate; pageUrl: string; title?: string; bypass?: boolean; tabId?: number };
 const hostName = "com.cdm.download_manager";
 const acceptedTypes = new Set(["accept", "accept-language", "origin", "user-agent", "cookie", "referer"]);
 
@@ -52,7 +52,7 @@ async function sendToDesktop(message: AddMessage, tabId: number): Promise<string
   if (!normalizeCandidates([message.candidate], message.pageUrl, rules, message.bypass)[0]) return "Filtered by your media rules";
   const request = {
     version: 1, action: "add", url: message.candidate.url, page_url: message.pageUrl,
-    title: message.title.slice(0, 512), media_type: (message.candidate.type ?? "").slice(0, 128),
+    title: (message.title ?? "").slice(0, 512), media_type: (message.candidate.type ?? "").slice(0, 128),
     ...(await captureHeaders(tabId, message.candidate.url)),
   };
   try {
@@ -63,7 +63,7 @@ async function sendToDesktop(message: AddMessage, tabId: number): Promise<string
 
 browser.runtime.onInstalled.addListener(() => {
   void browser.contextMenus.removeAll().then(() => {
-    browser.contextMenus.create({ id: "cdm-page", title: "Send page media to Cdm", contexts: ["page"] });
+    browser.contextMenus.create({ id: "cdm-page", title: "Show Cdm media controls", contexts: ["page"] });
     browser.contextMenus.create({ id: "cdm-link", title: "Send link to Cdm", contexts: ["link"] });
     browser.contextMenus.create({ id: "cdm-media", title: "Send media to Cdm", contexts: ["video", "audio"] });
   });
@@ -71,6 +71,10 @@ browser.runtime.onInstalled.addListener(() => {
 
 browser.contextMenus.onClicked.addListener((info, tab) => {
   if (!tab?.id || !isUrl(info.pageUrl)) return;
+  if (info.menuItemId === "cdm-page") {
+    void browser.scripting.executeScript({ target: { tabId: tab.id }, files: ["dist/content.js"] }).catch(() => undefined);
+    return;
+  }
   const url = info.linkUrl ?? info.srcUrl;
   if (!isUrl(url)) return;
   const modifiers = (info as typeof info & { modifiers?: string[] }).modifiers;
@@ -88,7 +92,7 @@ browser.webRequest.onBeforeSendHeaders.addListener((details) => {
 }, { urls: ["http://*/*", "https://*/*"] }, ["requestHeaders", "extraHeaders"]);
 
 browser.runtime.onMessage.addListener((raw: unknown, sender: browser.Runtime.MessageSender) => {
-  if (typeof raw === "object" && raw !== null && "type" in raw && raw.type === "SCAN_ACTIVE_TAB") {
+  if (sender.id === browser.runtime.id && typeof raw === "object" && raw !== null && "type" in raw && raw.type === "SCAN_ACTIVE_TAB") {
     const tabId = sender.tab?.id ?? Number((raw as { tabId?: unknown }).tabId);
     if (!Number.isInteger(tabId)) return Promise.resolve({ error: "No active tab" });
     return browser.scripting.executeScript({ target: { tabId }, files: ["dist/content.js"] })
@@ -99,7 +103,11 @@ browser.runtime.onMessage.addListener((raw: unknown, sender: browser.Runtime.Mes
   const tabId = sender.tab?.id ?? raw.tabId;
   if (typeof tabId !== "number" || !Number.isInteger(tabId)) return;
   return browser.tabs.get(tabId).then((tab) => {
-    if (!tab.url || new URL(tab.url).origin !== new URL(raw.pageUrl).origin) return "Page changed; scan again before sending media.";
+    if (!isUrl(tab.url)) return "Page changed; scan again before sending media.";
+    const currentPage = new URL(tab.url);
+    const scannedPage = new URL(raw.pageUrl);
+    currentPage.hash = scannedPage.hash = "";
+    if (currentPage.href !== scannedPage.href) return "Page changed; scan again before sending media.";
     return sendToDesktop(raw, tabId);
   }).then((status) => ({ status: status ?? "Request was not sent." }))
     .catch(() => ({ status: "The active tab is no longer available." }));

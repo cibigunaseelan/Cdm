@@ -1,5 +1,8 @@
 use std::path::Path;
-use std::{fs::File, io::Read};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ring::{
@@ -39,8 +42,35 @@ pub fn generate_keypair(
         .map_err(|_| std::io::Error::other("could not generate Ed25519 key"))?;
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
         .map_err(|_| std::io::Error::other("generated Ed25519 key is invalid"))?;
-    std::fs::write(private_path, pkcs8.as_ref())?;
-    std::fs::write(public_path, STANDARD.encode(pair.public_key().as_ref()))?;
+    // On Windows, the private file inherits the directory ACL. The release
+    // operator must use an offline directory restricted to their account.
+    let mut private_options = OpenOptions::new();
+    private_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        private_options.mode(0o600);
+    }
+    let mut private = private_options.open(private_path)?;
+    let result = (|| -> std::io::Result<()> {
+        let mut public = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(public_path)?;
+        let written = private.write_all(pkcs8.as_ref()).and_then(|()| {
+            public.write_all(STANDARD.encode(pair.public_key().as_ref()).as_bytes())
+        });
+        drop(public);
+        if written.is_err() {
+            let _ = std::fs::remove_file(public_path);
+        }
+        written
+    })();
+    drop(private);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(private_path);
+        return Err(error.into());
+    }
     println!("Generated an Ed25519 keypair. Keep the private PKCS#8 file offline; the public key is safe to distribute.");
     Ok(())
 }
@@ -95,7 +125,7 @@ pub fn verify_manifest(
     }
     let next = Version::parse(&manifest.version)?;
     let current = Version::parse(current_version)?;
-    if next <= current {
+    if !next.cmp_precedence(&current).is_gt() {
         return Err(format!(
             "refusing non-increasing update version {} <= {}",
             next, current
@@ -208,6 +238,54 @@ mod tests {
         )
         .unwrap();
         (dir, key, manifest, artifact)
+    }
+
+    #[test]
+    fn keygen_never_replaces_an_existing_output_or_leaves_a_partial_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private.pk8");
+        let public = dir.path().join("public.b64");
+
+        assert!(generate_keypair(&private, &private).is_err());
+        assert!(!private.exists());
+        std::fs::write(&public, b"keep public").unwrap();
+        assert!(generate_keypair(&private, &public).is_err());
+        assert!(!private.exists());
+        assert_eq!(std::fs::read(&public).unwrap(), b"keep public");
+
+        std::fs::remove_file(&public).unwrap();
+        generate_keypair(&private, &public).unwrap();
+        let private_bytes = std::fs::read(&private).unwrap();
+        let public_bytes = std::fs::read(&public).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(&private_bytes).unwrap();
+        assert_eq!(
+            STANDARD.decode(&public_bytes).unwrap(),
+            key.public_key().as_ref()
+        );
+        assert!(generate_keypair(&private, &public).is_err());
+        assert_eq!(std::fs::read(&private).unwrap(), private_bytes);
+        assert_eq!(std::fs::read(&public).unwrap(), public_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&private).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_updates_with_equal_semver_precedence() {
+        let (dir, key, mut manifest, _artifact) = fixture();
+        let path = dir.path().join("manifest.json");
+        let public = dir.path().join("public.key");
+        manifest.version = "1.1.0+repack.2".into();
+        manifest.signature = STANDARD.encode(key.sign(&manifest.signed_bytes()).as_ref());
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        assert!(verify_manifest(&path, &public, "stable", "1.1.0+repack.1").is_err());
+        assert!(verify_manifest(&path, &public, "stable", "1.0.9+repack.9").is_ok());
     }
 
     #[test]

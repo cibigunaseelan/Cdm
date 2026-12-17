@@ -19,6 +19,24 @@ describe("media rules", () => {
     expect(shouldInclude({ url: "https://cdn.example/file.mp4" }, "https://excluded.example/watch", { ...defaultRules, excludedHosts: ["excluded.example"] })).toBe(false);
   });
 
+  test("uses measured resource size when a duplicate DOM source has no size", () => {
+    const url = "https://cdn.example/movie.mp4";
+    const page = "https://site.example/watch";
+    const candidates = [{ url, type: "video/mp4" }, { url, size: 128 }];
+    expect(normalizeCandidates(candidates, page)).toEqual([]);
+    expect(normalizeCandidates(candidates, page, defaultRules, true)).toEqual([
+      { url, type: "video/mp4", size: 128 },
+    ]);
+  });
+
+  test("keeps both stream manifests below the threshold without MIME metadata", () => {
+    const urls = ["https://cdn.example/video.M3U8?variant=live", "https://cdn.example/video.mpd"];
+    for (const url of urls) {
+      expect(shouldInclude({ url, size: 128 }, "https://site.example/watch", defaultRules)).toBe(true);
+      expect(shouldInclude({ url, size: 128 }, "https://site.example/watch", { ...defaultRules, allowedExtensions: [".mp4"] })).toBe(false);
+    }
+  });
+
   test("uses active-tab access and declares Firefox's optional collection categories", () => {
     const chromium = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8")) as Record<string, unknown>;
     const firefox = JSON.parse(readFileSync(new URL("../manifest.firefox.json", import.meta.url), "utf8")) as { browser_specific_settings?: { gecko?: { data_collection_permissions?: { required?: string[]; optional?: string[] } } } };

@@ -6,7 +6,7 @@
 //! (dropped connections, 429/503, expiring links, a full disk, Ctrl-C) leaves a state file from
 //! which the next call resumes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::io;
@@ -507,15 +507,21 @@ async fn attempt_range(sh: &Shared, work: Work) -> Attempt {
         work.start,
         work.end - 1
     ));
-    let sent = net::send(
-        &sh.client,
-        &sh.opts.net,
-        Method::GET,
-        &url,
-        &sh.creds_origin,
-        &extra,
-    )
-    .await;
+    let Some(sent) = sh
+        .opts
+        .cancel
+        .run_until_cancelled(net::send(
+            &sh.client,
+            &sh.opts.net,
+            Method::GET,
+            &url,
+            &sh.creds_origin,
+            &extra,
+        ))
+        .await
+    else {
+        return Attempt::Cancelled;
+    };
     let (mut resp, _) = match sent {
         Ok(r) => r,
         Err(net::FetchError::Request(e)) if e.is_connect() => {
@@ -590,16 +596,18 @@ async fn attempt_range(sh: &Shared, work: Work) -> Attempt {
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_AT + 64 * 1024);
     let mut failure: Option<String> = None;
     loop {
-        if sh.opts.cancel.is_cancelled() {
-            let r = flush(sh, work.id, &mut pos, &mut buf).await;
-            return match r {
-                Ok(_) => Attempt::Cancelled,
-                Err(e) => Attempt::Fatal(e),
-            };
-        }
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                sh.opts.limits.acquire(chunk.len() as u64).await;
+        let chunk = sh.opts.cancel.run_until_cancelled(resp.chunk()).await;
+        match chunk {
+            Some(Ok(Some(chunk))) => {
+                if sh
+                    .opts
+                    .cancel
+                    .run_until_cancelled(sh.opts.limits.acquire(chunk.len() as u64))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
                 sh.add_buffered(chunk.len());
                 sh.received.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 buf.extend_from_slice(&chunk);
@@ -611,8 +619,8 @@ async fn attempt_range(sh: &Shared, work: Work) -> Attempt {
                     }
                 }
             }
-            Ok(None) => break,
-            Err(e) => {
+            Some(Ok(None)) | None => break,
+            Some(Err(e)) => {
                 failure = Some(e.to_string());
                 break;
             }
@@ -620,6 +628,7 @@ async fn attempt_range(sh: &Shared, work: Work) -> Attempt {
     }
     match flush(sh, work.id, &mut pos, &mut buf).await {
         Err(e) => return Attempt::Fatal(e),
+        Ok(_) if sh.opts.cancel.is_cancelled() => return Attempt::Cancelled,
         Ok(true) => {
             return match sh.planner.lock().unwrap().complete(work.id) {
                 Ok(()) => Attempt::Done,
@@ -649,7 +658,15 @@ async fn expired(sh: &Shared, url: &Url, generation: u64, status: StatusCode) ->
     }
     if let Some(refresh) = &sh.opts.refresh {
         sh.log(format!("refreshing link {}", redact_url(url)));
-        if let Some(new) = refresh(url.to_string()).await {
+        let Some(refreshed) = sh
+            .opts
+            .cancel
+            .run_until_cancelled(refresh(url.to_string()))
+            .await
+        else {
+            return Attempt::Cancelled;
+        };
+        if let Some(new) = refreshed {
             if let Ok(new) = Url::parse(&new) {
                 sh.replace_url(new);
                 return Attempt::Retry {
@@ -767,20 +784,28 @@ async fn controller(sh: Arc<Shared>) {
     let mut tick = tokio::time::interval(dt);
     tick.tick().await;
     let mut last = 0u64;
-    let mut history: Vec<f64> = Vec::new();
+    const FINE: usize = 12;
+    let mut history = VecDeque::<f64>::with_capacity(FINE);
     // Some(tick, baseline) while we wait to see what the newest connection added.
     let mut pending: Option<(u32, f64)> = None;
     let mut strikes = 0u32;
     let (mut fine, mut fine_wait) = (false, 0u32);
-    const FINE: usize = 12;
     let (mut settled, mut ticks, mut settled_at) = (!sh.opts.adaptive, 0u32, 0u32);
     let can_grow = sh.opts.adaptive;
-    let recent = |h: &[f64], n: usize| -> f64 {
+    let recent = |h: &VecDeque<f64>, n: usize| -> f64 {
         let n = n.min(h.len()).max(1);
-        h[h.len() - n..].iter().sum::<f64>() / n as f64
+        h.iter().rev().take(n).sum::<f64>() / n as f64
     };
     loop {
-        tick.tick().await;
+        if sh
+            .opts
+            .cancel
+            .run_until_cancelled(tick.tick())
+            .await
+            .is_none()
+        {
+            return;
+        }
         if sh.stop() {
             return;
         }
@@ -789,7 +814,10 @@ async fn controller(sh: Arc<Shared>) {
         let rate = (got - last) as f64 / dt.as_secs_f64();
         last = got;
         ticks += 1;
-        history.push(rate);
+        if history.len() == FINE {
+            history.pop_front();
+        }
+        history.push_back(rate);
 
         let cap = sh.cap.load(Ordering::SeqCst);
         let mut target = sh.target.load(Ordering::SeqCst).min(cap);
@@ -973,7 +1001,14 @@ pub async fn download(url: &str, opts: Options) -> Result<Outcome, Error> {
     let client = net::build_client(&opts.net)?;
     let mut all_urls = vec![url.to_string()];
     all_urls.extend(opts.mirrors.iter().cloned());
-    let probe = probe_with_retries(&client, &opts, &all_urls).await?;
+    let Some(probe) = opts
+        .cancel
+        .run_until_cancelled(probe_with_retries(&client, &opts, &all_urls))
+        .await
+    else {
+        return Ok(Outcome::Paused);
+    };
+    let probe = probe?;
     let creds_origin = Url::parse(url).map_err(ProbeError::from)?;
 
     let name = opts
@@ -1253,27 +1288,37 @@ async fn single_stream(
     });
     let mut attempt = 0u32;
     let total = loop {
-        let sent = net::send(
-            &client,
-            &opts.net,
-            Method::GET,
-            &probe.final_url,
-            &creds_origin,
-            &[],
-        )
-        .await;
+        let Some(sent) = opts
+            .cancel
+            .run_until_cancelled(net::send(
+                &client,
+                &opts.net,
+                Method::GET,
+                &probe.final_url,
+                &creds_origin,
+                &[],
+            ))
+            .await
+        else {
+            return Ok(Outcome::Paused);
+        };
         let result: Result<u64, String> = match sent {
             Ok((mut resp, _)) if resp.status().is_success() => {
                 let mut pos = 0u64;
                 let mut buf = Vec::with_capacity(FLUSH_AT + 64 * 1024);
                 let mut failure = None;
                 loop {
-                    if opts.cancel.is_cancelled() {
-                        return Ok(Outcome::Paused);
-                    }
-                    match resp.chunk().await {
-                        Ok(Some(c)) => {
-                            opts.limits.acquire(c.len() as u64).await;
+                    match opts.cancel.run_until_cancelled(resp.chunk()).await {
+                        None => return Ok(Outcome::Paused),
+                        Some(Ok(Some(c))) => {
+                            if opts
+                                .cancel
+                                .run_until_cancelled(opts.limits.acquire(c.len() as u64))
+                                .await
+                                .is_none()
+                            {
+                                return Ok(Outcome::Paused);
+                            }
                             buf.extend_from_slice(&c);
                             if buf.len() >= FLUSH_AT {
                                 let n = buf.len() as u64;
@@ -1285,8 +1330,8 @@ async fn single_stream(
                                 pos += n;
                             }
                         }
-                        Ok(None) => break,
-                        Err(e) => {
+                        Some(Ok(None)) => break,
+                        Some(Err(e)) => {
                             failure = Some(e.to_string());
                             break;
                         }
@@ -1322,7 +1367,9 @@ async fn single_stream(
                 }
                 let d =
                     (opts.backoff_base * 2u32.saturating_pow(attempt - 1)).min(opts.backoff_max);
-                sleep(d).await;
+                if opts.cancel.run_until_cancelled(sleep(d)).await.is_none() {
+                    return Ok(Outcome::Paused);
+                }
             }
         }
     };

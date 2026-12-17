@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
             val videoDownloads by repository.videoDownloads.collectAsState()
             val videoEngineUpdate by repository.videoEngineUpdate.collectAsState()
             val message by repository.message.collectAsState()
+            val queueReady by repository.ready.collectAsState()
             DownloadHome(
                 sharedLink = sharedLink,
                 tasks = tasks,
@@ -67,12 +68,11 @@ class MainActivity : ComponentActivity() {
                 ffmpegEngineVersion = BuildConfig.FFMPEG_ANDROID_VERSION,
                 videoEngineUpdate = videoEngineUpdate,
                 message = message,
+                queueReady = queueReady,
                 wifiOnlyInitial = wifiOnly,
                 folderLabel = folderLabel,
-                onAddUrl = { url, wifi -> repository.addUrl(url, wifi) },
-                onAddMagnet = repository::addMagnet,
+                onAddLinks = repository::addLinks,
                 onAddVideoUrl = repository::addVideoSite,
-                onAddTorrentFile = repository::addTorrentFile,
                 onPause = { id -> tasks.firstOrNull { it.id == id }?.let(repository::pause) },
                 onResume = { id -> tasks.firstOrNull { it.id == id }?.let(repository::resume) },
                 onCancel = { id -> tasks.firstOrNull { it.id == id }?.let(repository::cancel) },

@@ -45,7 +45,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let private = PathBuf::from(args.next().ok_or("missing private key output path")?);
             let public = PathBuf::from(args.next().ok_or("missing public key output path")?);
             if args.next().is_some() {
-                return Err("usage: release_tools keygen <private-pkcs8> <public-base64>".into());
+                return Err("usage: release_tools keygen <private-pkcs8> <public-base64>; on Windows put the private key in an existing offline directory with access restricted to the release operator".into());
             }
             update_manifest::generate_keypair(&private, &public)
         }
@@ -73,8 +73,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let update = update_manifest::verify_manifest(&manifest, &public, &channel, &current)?;
             if let Some(artifact) = artifact {
                 update_manifest::verify_artifact(&update, &artifact)?;
+                println!(
+                    "Verified {} {} update and package hash",
+                    update.channel, update.version
+                );
+            } else {
+                println!(
+                    "Verified {} {} update metadata only; package hash not checked",
+                    update.channel, update.version
+                );
             }
-            println!("Verified {} {} update", update.channel, update.version);
             Ok(())
         }
         _ => Err("usage: release_tools <msi|keygen|sign-update|verify-update> ...".into()),
@@ -96,12 +104,19 @@ fn build_msi(
     )?;
     let firefox_manifest =
         native_manifest(host_native::FIREFOX_EXTENSION_ID, "allowed_extensions")?;
-    let staging = out.with_extension("payload");
-    std::fs::create_dir_all(&staging)?;
-    let app_dest = staging.join("app_desktop.exe");
-    let host_dest = staging.join("host_native.exe");
-    let chromium_dest = staging.join(format!("{HOST_NAME}.json"));
-    let firefox_dest = staging.join(format!("{HOST_NAME}.firefox.json"));
+    let parent = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".cdm-msi-payload-")
+        .tempdir_in(parent)?;
+    let stage = staging.path();
+    let app_dest = stage.join("app_desktop.exe");
+    let host_dest = stage.join("host_native.exe");
+    let chromium_dest = stage.join(format!("{HOST_NAME}.json"));
+    let firefox_dest = stage.join(format!("{HOST_NAME}.firefox.json"));
     std::fs::copy(app, &app_dest)?;
     std::fs::copy(host, &host_dest)?;
     std::fs::write(&chromium_dest, chromium_manifest)?;
@@ -150,7 +165,6 @@ fn build_msi(
         registry,
     };
     build(&spec, out)?;
-    let _ = std::fs::remove_dir_all(staging);
     println!("Built private MSI: {}", out.display());
     Ok(())
 }
@@ -183,6 +197,26 @@ fn native_manifest(caller_id: &str, caller_key: &str) -> Result<Vec<u8>, serde_j
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msi_build_preserves_an_existing_payload_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app.exe");
+        let host = dir.path().join("host.exe");
+        let msi = dir.path().join("test.msi");
+        let sibling = msi.with_extension("payload");
+        std::fs::create_dir(&sibling).unwrap();
+        let sentinel = sibling.join("keep.txt");
+        std::fs::write(&sentinel, b"unrelated data").unwrap();
+        std::fs::write(&app, b"test application payload").unwrap();
+        std::fs::write(&host, b"test native-host payload").unwrap();
+
+        build_msi(&app, &host, &msi, "1.0.0").unwrap();
+
+        assert!(msi.is_file());
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"unrelated data");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
 
     #[test]
     fn chromium_and_firefox_manifests_have_distinct_allowlist_fields() {

@@ -8,6 +8,7 @@
 use core_http::net::redact_url;
 use core_types::{Priority, TaskId, TaskState};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Crate name, used by the smoke test.
@@ -426,16 +427,23 @@ impl Store {
     }
 
     /// Put the listed tasks first, in that order; the rest follow in their old order.
+    /// Unknown IDs and repeated selections are ignored.
     pub fn reorder(&mut self, order: &[TaskId]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let mut rest: Vec<i64> = {
+        let rest: Vec<i64> = {
             let mut st = tx.prepare("SELECT id FROM tasks ORDER BY queue_pos, id")?;
             let ids = st.query_map([], |r| r.get::<_, i64>(0))?;
             ids.collect::<std::result::Result<_, _>>()?
         };
-        rest.retain(|i| !order.iter().any(|o| o.0 as i64 == *i));
-        let all = order.iter().map(|o| o.0 as i64).chain(rest);
-        for (pos, id) in all.enumerate() {
+        let mut unselected: HashSet<i64> = rest.iter().copied().collect();
+        let mut reordered = Vec::with_capacity(rest.len());
+        for id in order.iter().filter_map(|task| i64::try_from(task.0).ok()) {
+            if unselected.remove(&id) {
+                reordered.push(id);
+            }
+        }
+        reordered.extend(rest.into_iter().filter(|id| unselected.contains(id)));
+        for (pos, id) in reordered.into_iter().enumerate() {
             tx.execute(
                 "UPDATE tasks SET queue_pos = ?2 WHERE id = ?1",
                 params![id, pos as i64 + 1],
@@ -456,14 +464,24 @@ impl Store {
 
     /// Replace a task's segments atomically: either all of the new set is stored or none is.
     pub fn save_segments(&mut self, id: TaskId, segs: &[Segment]) -> Result<()> {
-        for s in segs {
+        let mut ordered: Vec<_> = segs.iter().collect();
+        ordered.sort_unstable_by_key(|s| s.start);
+        let mut previous_end = 0;
+        for s in &ordered {
             if s.start >= s.end || s.pos < s.start || s.pos > s.end {
                 return Err(Error::BadSegments("position outside its range"));
             }
+            if s.end > i64::MAX as u64 {
+                return Err(Error::BadSegments("range exceeds SQLite integer capacity"));
+            }
+            if s.start < previous_end {
+                return Err(Error::BadSegments("ranges overlap"));
+            }
+            previous_end = s.end;
         }
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM segments WHERE task_id = ?1", [id.0 as i64])?;
-        for s in segs {
+        for s in ordered {
             tx.execute(
                 "INSERT INTO segments (task_id, start, end, pos) VALUES (?1, ?2, ?3, ?4)",
                 params![id.0 as i64, s.start as i64, s.end as i64, s.pos as i64],

@@ -7,11 +7,17 @@ use core_http::downloader::{OnChanged, Options};
 use core_http::sanitize::Collision;
 use core_types::{AfterQueue, TaskState};
 use std::io::Write;
+
+mod batch;
 use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "\
 usage: cdm get <url> [options]
+       cdm batch <manifest.txt> [-o <dir>] [--quiet]
+
+  batch reads up to 100 HTTP(S) URLs, one per line; blank lines and # comments
+  are ignored. It validates the full list, then downloads in order.
 
   -o, --output <dir>          folder for the file (default: current folder)
   -n, --name <file>           file name to use instead of the server's
@@ -132,26 +138,44 @@ fn human(n: f64) -> String {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) != Some("get") {
-        eprint!("{USAGE}");
-        return ExitCode::from(2);
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("get") => match parse(args.collect()) {
+            Ok(parsed) => run_download(parsed).await,
+            Err(e) if e.is_empty() => {
+                print!("{USAGE}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(&e),
+        },
+        Some("batch") => {
+            if let Err(error) = batch::run(args).await {
+                return match error {
+                    batch::BatchError::Input(message) => fail(&message),
+                    batch::BatchError::Download(code) => code,
+                };
+            }
+            ExitCode::SUCCESS
+        }
+        Some("-h" | "--help") => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
     }
-    args.remove(0);
-    let Parsed {
+}
+
+async fn run_download(
+    Parsed {
         add,
         base,
         after,
         quiet,
-    } = match parse(args) {
-        Ok(v) => v,
-        Err(e) if e.is_empty() => {
-            print!("{USAGE}");
-            return ExitCode::SUCCESS;
-        }
-        Err(e) => return fail(&e),
-    };
-
+    }: Parsed,
+) -> ExitCode {
     let engine = match Engine::start(EngineConfig {
         base,
         max_concurrent: 1,
@@ -184,7 +208,7 @@ async fn main() -> ExitCode {
                 let Some(ev) = ev else { break };
                 match ev.kind {
                     EventKind::Progress { id: i, done, total, rate, connections } if i == id && !quiet => {
-                        let pct = total.filter(|t| *t > 0).map(|t| format!(" {:>3}%", done * 100 / t)).unwrap_or_default();
+                        let pct = total.filter(|t| *t > 0).map(|t| format!(" {:>3}%", ((done as u128 * 100) / t as u128).min(100))).unwrap_or_default();
                         eprint!("\r{} of {}{pct}  {}/s  {connections} conn   ", human(done as f64), total.map_or("?".into(), |t| human(t as f64)), human(rate));
                         let _ = std::io::stderr().flush();
                     }

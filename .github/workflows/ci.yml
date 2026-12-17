@@ -1,7 +1,7 @@
 name: Rust
 on:
   push:
-    branches: [main]
+    branches: [main, audit]
     paths-ignore:
       - "apps/android/**"
       - ".github/workflows/android.yml"
@@ -9,6 +9,9 @@ on:
     paths-ignore:
       - "apps/android/**"
       - ".github/workflows/android.yml"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -52,6 +55,7 @@ jobs:
       - run: cargo llvm-cov -p core_http --test planner --ignore-filename-regex "(lib\.rs|testserver|tests[\/]|downloader|limiter|net\.rs|sanitize|state\.rs|checksum)" --fail-uncovered-lines 0
 
   torrent-fuzz:
+    if: github.ref != 'refs/heads/audit'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

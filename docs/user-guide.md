@@ -4,7 +4,7 @@ Cdm is a Windows desktop download manager. It handles direct HTTP(S) downloads, 
 
 ## Direct downloads
 
-Open **Add**, paste an HTTP or HTTPS URL, review the destination and any detected size or resume support, then confirm. Cdm writes into the configured download folder. Completed downloads appear in the task list, where you can pause, resume, open, or remove them. If a server does not support byte ranges, Cdm uses one stream and cannot resume a partial transfer from that server.
+Open **Add**, paste an HTTP or HTTPS URL, review the destination and any detected size or resume support, then confirm. Cdm writes into the configured download folder. The task list shows each transfer’s status. Select a row to pause a queued or running transfer, resume a paused or failed transfer, reveal its destination in the file manager, or remove it from the list without deleting files. **Details** toggles the panel for the selected transfer. Sorting keeps the same transfer selected; filtering it out clears the selection. If a server does not support byte ranges, Cdm uses one stream and cannot resume a partial transfer from that server.
 
 The **Settings** screen controls the download folder, connection count, global speed limit, and proxy. A server or network may impose a lower practical connection limit than the configured value. Start with the default connection count and reduce it when a server returns frequent rate limits.
 
@@ -12,7 +12,7 @@ The **Settings** screen controls the download folder, connection count, global s
 
 The extension is built from `extension/` and loaded unpacked; see [Browser integration](browser-integration.md) and [the extension README](../extension/README.md). Open the extension on a page to inspect supported media, then choose an item. Cdm opens a review form and waits for confirmation before starting a download.
 
-Header capture is off by default. Grant optional site access only when the media server needs cookies or a referrer. Captured headers are short-lived and are not saved in task history. The extension and native host communicate through browser native messaging; the host does not open a network listener.
+Header capture is off by default. Grant optional site access only when the media server needs cookies or a referrer. Captured headers are short-lived and are not saved in task history. Editing the prefilled link drops the original browser headers, cookies, and referrer. The extension and native host communicate through browser native messaging; the host does not open a network listener.
 
 ## Torrents
 

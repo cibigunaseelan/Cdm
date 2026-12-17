@@ -1163,6 +1163,7 @@ dependencies = [
  "testserver",
  "tokio",
  "tokio-util",
+ "url",
 ]
 
 [[package]]

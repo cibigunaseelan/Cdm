@@ -28,10 +28,11 @@ async function scan(): Promise<void> {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   if (!tab?.id || !tab.url) { setStatus("Open a normal web page to scan media."); return; }
   const result = await browser.runtime.sendMessage({ type: "SCAN_ACTIVE_TAB", tabId: tab.id }) as { candidates?: MediaCandidate[]; pageUrl?: string; title?: string; error?: string };
-  if (result.error || !result.pageUrl) { setStatus(result.error ?? "Could not scan this page."); return; }
+  if (!result?.pageUrl || result.error) { setStatus(result?.error ?? "Could not scan this page."); return; }
   const { rules } = await browser.storage.local.get("rules");
   const candidates = normalizeCandidates(result.candidates ?? [], result.pageUrl, sanitizeRules(rules));
   setStatus(candidates.length ? `${candidates.length} media item(s) found` : "No media matched your rules.");
+  const scannedTabId = tab.id;
   for (const candidate of candidates) {
     const li = document.createElement("li");
     const label = document.createElement("div");
@@ -41,10 +42,19 @@ async function scan(): Promise<void> {
     button.textContent = "Send to Cdm";
     button.addEventListener("click", async () => {
       button.disabled = true;
-      const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-      const response = await browser.runtime.sendMessage({ type: "ADD_MEDIA", candidate, pageUrl: result.pageUrl, title: result.title ?? "", tabId: tab?.id }) as { status?: string };
-      setStatus(response.status ?? "Request sent.");
-      button.disabled = false;
+      try {
+        const [activeTab] = await browser.tabs.query({ active: true, currentWindow: true });
+        if (activeTab?.id !== scannedTabId) {
+          setStatus("Active tab changed. Scan this page again.");
+          return;
+        }
+        const response = await browser.runtime.sendMessage({ type: "ADD_MEDIA", candidate, pageUrl: result.pageUrl, title: result.title ?? "", tabId: scannedTabId }) as { status?: string } | undefined;
+        setStatus(response?.status ?? "Cdm did not respond. Try again.");
+      } catch {
+        setStatus("Could not reach Cdm. Try again.");
+      } finally {
+        button.disabled = false;
+      }
     });
     li.append(label, button);
     list?.append(li);
@@ -88,4 +98,4 @@ async function initRules(): Promise<void> {
 
 void initHeaderCapture();
 void initRules();
-document.querySelector<HTMLButtonElement>("#scan")?.addEventListener("click", () => void scan());
+document.querySelector<HTMLButtonElement>("#scan")?.addEventListener("click", () => void scan().catch(() => setStatus("Could not scan this page.")));

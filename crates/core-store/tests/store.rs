@@ -82,7 +82,7 @@ fn tasks_round_trip_and_keep_queue_order() {
     let c = s.add_task(&task("http://h/c"), 12).unwrap();
     let ids: Vec<_> = s.tasks().unwrap().iter().map(|t| t.id).collect();
     assert_eq!(ids, [a, b, c]);
-    s.reorder(&[c, a]).unwrap();
+    s.reorder(&[c, TaskId(u64::MAX), a, c]).unwrap();
     let ids: Vec<_> = s.tasks().unwrap().iter().map(|t| t.id).collect();
     assert_eq!(ids, [c, a, b]);
 
@@ -152,7 +152,7 @@ fn segments_are_saved_whole_or_not_at_all() {
     assert!(s.save_segments(id, &bad).is_err());
     assert_eq!(s.segments(id).unwrap(), old);
 
-    // a failure half way through the write (duplicate key) rolls the delete back too
+    // Duplicate starts and overlaps are rejected before starting the transaction.
     let dup = [
         Segment {
             start: 0,
@@ -166,6 +166,32 @@ fn segments_are_saved_whole_or_not_at_all() {
         },
     ];
     assert!(s.save_segments(id, &dup).is_err());
+    let overlap = [
+        Segment {
+            start: 20,
+            end: 100,
+            pos: 30,
+        },
+        Segment {
+            start: 0,
+            end: 40,
+            pos: 10,
+        },
+    ];
+    assert!(matches!(
+        s.save_segments(id, &overlap),
+        Err(core_store::Error::BadSegments("ranges overlap"))
+    ));
+    assert!(s
+        .save_segments(
+            id,
+            &[Segment {
+                start: i64::MAX as u64,
+                end: i64::MAX as u64 + 1,
+                pos: i64::MAX as u64,
+            }]
+        )
+        .is_err());
     assert_eq!(
         s.segments(id).unwrap(),
         old,

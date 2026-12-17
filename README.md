@@ -54,3 +54,13 @@ Release checksum manifests are fetched over HTTPS from the official GitHub relea
 - [Performance benchmarks](docs/benchmarks.md)
 
 Security: see [SECURITY.md](SECURITY.md) and the [torrent network privacy notice](docs/torrent-network-privacy.md). License: MIT, see [docs/adr/0001-license.md](docs/adr/0001-license.md).
+
+## Product audit
+
+See the [audit report](docs/audit/README.md) for implemented changes, competitor gaps, and platform release checks. The CLI accepts a batch manifest of up to 100 distinct HTTP(S) links:
+
+```sh
+cdm batch ./urls.txt
+```
+
+Put one link per line. Blank lines and lines beginning with `#` are ignored. The full list is validated before any download starts. Downloads run in order; on a failure, previous completed files remain. Retry with only the remaining links to avoid duplicate files.

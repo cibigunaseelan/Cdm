@@ -246,6 +246,11 @@ impl DownloadListModel {
     }
 }
 
+/// Translate a stable task ID into the latest visible table ordering.
+pub fn remap_selected_row(selected: Option<TaskId>, visible: &[TaskId]) -> Option<usize> {
+    selected.and_then(|id| visible.iter().position(|candidate| *candidate == id))
+}
+
 fn name(task: &TaskInfo) -> &str {
     task.filename.as_deref().unwrap_or(&task.url)
 }
@@ -384,6 +389,27 @@ pub enum AddOrigin {
 }
 
 impl AddForm {
+    /// Editing the link ends the browser-supplied context and discards stale link metadata.
+    pub fn replace_url(&mut self, url: String) -> bool {
+        let changed = self.url.trim() != url.trim();
+        self.url = url;
+        if changed {
+            self.clear_extension_context();
+            self.size = None;
+            self.resume_supported = None;
+            self.probed_private_target = false;
+        }
+        changed
+    }
+
+    pub fn clear_extension_context(&mut self) {
+        self.origin = AddOrigin::Manual;
+        self.extension_headers.clear();
+        self.extension_cookie = None;
+        self.extension_referer = None;
+        self.extension_source = None;
+    }
+
     /// Build a form for a trusted native-host request. The UI must still obtain
     /// explicit confirmation before this request can be sent to the engine.
     pub fn from_extension(url: String, folder: String, connections: String) -> Self {
@@ -626,6 +652,54 @@ mod tests {
     use super::*;
     use core_api::{EventKind, TaskInfo};
     use core_types::Priority;
+
+    #[test]
+    fn selected_row_follows_task_identity_or_clears() {
+        let mut model = DownloadListModel::default();
+        model.replace_tasks(vec![
+            row(1, "selected.iso", TaskState::Running, 1),
+            row(2, "other.iso", TaskState::Running, 2),
+        ]);
+        let selected = model.visible_ids().first().copied();
+        model.sort = Some(SortOrder {
+            column: SortColumn::Size,
+            ascending: true,
+        });
+        model.apply_event(&Event {
+            seq: 1,
+            at: 1,
+            kind: EventKind::Progress {
+                id: TaskId(1),
+                done: 25,
+                total: Some(200),
+                rate: 5.0,
+                connections: 1,
+            },
+        });
+        assert_eq!(remap_selected_row(selected, &model.visible_ids()), Some(1));
+        model.filter = "other".into();
+        assert_eq!(remap_selected_row(selected, &model.visible_ids()), None);
+        assert_eq!(remap_selected_row(None, &model.visible_ids()), None);
+    }
+
+    #[test]
+    fn changing_reviewed_link_drops_old_link_metadata_and_browser_context() {
+        let mut form =
+            AddForm::from_extension("https://first.invalid/file".into(), ".".into(), "4".into());
+        form.extension_referer = Some("https://first.invalid/".into());
+        form.extension_headers = vec![("X-Test".into(), "fixture".into())];
+        form.size = Some(1024);
+        form.probed_private_target = true;
+
+        assert!(!form.replace_url(" https://first.invalid/file ".into()));
+        assert_eq!(form.origin, AddOrigin::BrowserExtension);
+        assert!(form.replace_url("https://second.invalid/file".into()));
+        assert_eq!(form.origin, AddOrigin::Manual);
+        assert!(form.extension_headers.is_empty());
+        assert!(form.extension_referer.is_none());
+        assert!(form.size.is_none());
+        assert!(!form.probed_private_target);
+    }
 
     fn row(id: u64, name: &str, state: TaskState, created_at: i64) -> TaskInfo {
         TaskInfo {

@@ -1,7 +1,7 @@
 name: Android
 on:
   push:
-    branches: [main]
+    branches: [main, audit]
     paths:
       - "apps/android/**"
       - "crates/**"
@@ -58,6 +58,7 @@ jobs:
         with:
           tool: cargo-ndk@4.1.2
       - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"'
+      - run: ./gradlew testStandardDebugUnitTest testVideoDebugUnitTest
       - run: ./gradlew lintStandardDebug lintVideoDebug
       - run: ./gradlew assembleStandardDebug assembleVideoDebug --stacktrace
       - uses: actions/upload-artifact@v4

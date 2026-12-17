@@ -19,6 +19,7 @@ core_http = { path = "../core-http" }
 core_types = { path = "../core-types" }
 tokio = { workspace = true, features = ["signal"] }
 tokio-util = "0.7"
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

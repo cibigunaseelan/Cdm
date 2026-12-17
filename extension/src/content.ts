@@ -1,4 +1,4 @@
-import { normalizeCandidates, type MediaCandidate } from "./rules";
+import { mergeCandidates, normalizeCandidates, sanitizeRules, type MediaCandidate } from "./rules";
 import browser from "webextension-polyfill";
 
 const HOST_ID = "cdm-media-control";
@@ -13,10 +13,10 @@ function findCandidates(): MediaCandidate[] {
   for (const entry of performance.getEntriesByType("resource")) {
     const resource = entry as PerformanceResourceTiming;
     if (/\.(mp4|m3u8|mpd|webm|mp3|m4a|m4v|m4s|ts)(?:$|\?)/i.test(resource.name)) {
-      found.push({ url: resource.name, size: resource.transferSize || undefined });
+      found.push({ url: resource.name, size: resource.decodedBodySize || undefined });
     }
   }
-  return normalizeCandidates(found, location.href);
+  return mergeCandidates(found);
 }
 
 function mount(): void {
@@ -35,9 +35,13 @@ function mount(): void {
     button.disabled = true;
     button.textContent = "Opening Cdm…";
     try {
-      const candidates = findCandidates();
+      const { rules } = await browser.storage.local.get("rules");
+      const candidates = normalizeCandidates(findCandidates(), location.href, sanitizeRules(rules), event.shiftKey);
       const first = candidates[0];
-      if (first) await browser.runtime.sendMessage({ type: "ADD_MEDIA", candidate: first, pageUrl: location.href, title: document.title, bypass: event.shiftKey });
+      if (first) {
+        const response = await browser.runtime.sendMessage({ type: "ADD_MEDIA", candidate: first, pageUrl: location.href, title: document.title, bypass: event.shiftKey }) as { status?: string } | undefined;
+        button.textContent = response?.status ?? "Cdm could not accept this request";
+      }
       else button.textContent = "No media found";
     } catch { button.textContent = "Open Cdm extension"; }
     finally { window.setTimeout(() => { button.disabled = false; button.textContent = "Send media to Cdm"; }, 2200); }

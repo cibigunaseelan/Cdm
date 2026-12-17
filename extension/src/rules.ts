@@ -26,16 +26,29 @@ export function shouldInclude(candidate: MediaCandidate, pageUrl: string, rules:
   const extensionMatch = rules.allowedExtensions.some((extension) => media.pathname.toLowerCase().endsWith(extension));
   const typeMatch = /^(video|audio)\//i.test(candidate.type ?? "") || /mpegurl|dash\+xml/i.test(candidate.type ?? "");
   if (!extensionMatch && !typeMatch) return false;
-  return bypass || typeMatch && /mpegurl|dash\+xml/i.test(candidate.type ?? "") || candidate.size === undefined || candidate.size >= rules.minimumBytes;
+  const manifest = /\.(m3u8|mpd)$/i.test(media.pathname) || /mpegurl|dash\+xml/i.test(candidate.type ?? "");
+  return bypass || manifest || candidate.size === undefined || candidate.size >= rules.minimumBytes;
+}
+
+export function mergeCandidates(candidates: MediaCandidate[]): MediaCandidate[] {
+  // DOM sources often arrive first without a MIME type or measurable size.
+  // Fill in that missing information before applying the rules, not after.
+  const byUrl = new Map<string, MediaCandidate>();
+  for (const candidate of candidates) {
+    const previous = byUrl.get(candidate.url);
+    if (!previous) {
+      byUrl.set(candidate.url, candidate);
+    } else {
+      byUrl.set(candidate.url, {
+        url: candidate.url,
+        ...(previous.type || candidate.type ? { type: previous.type || candidate.type } : {}),
+        ...(previous.size !== undefined || candidate.size !== undefined ? { size: previous.size ?? candidate.size } : {}),
+      });
+    }
+  }
+  return [...byUrl.values()];
 }
 
 export function normalizeCandidates(candidates: MediaCandidate[], pageUrl: string, rules = defaultRules, bypass = false): MediaCandidate[] {
-  const seen = new Set<string>();
-  return candidates.filter((candidate) => {
-    if (!shouldInclude(candidate, pageUrl, rules, bypass)) return false;
-    const key = candidate.url;
-    if (seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+  return mergeCandidates(candidates).filter((candidate) => shouldInclude(candidate, pageUrl, rules, bypass));
 }

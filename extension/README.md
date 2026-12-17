@@ -22,7 +22,7 @@ Build the native host and register it for the current Windows user using the com
 
 - Finds audio/video source URLs and media resources already seen by page performance entries.
 - Filters by minimum size, allowed extension/type, and excluded page hosts. HLS/DASH manifests remain eligible below the size threshold. Hold Shift while activating the floating button to bypass the media rules.
-- Adds page, link, video, and audio context-menu actions.
+- The page context-menu action shows the media controls without sending a download. Links, video, and audio have explicit actions to send supported media for desktop review.
 - Forwards bounded Cookie, Referer, Accept, Accept-Language, Origin, and User-Agent values through native messaging when optional host access is granted.
 - Native messages are schema checked in the service worker and again by the host. The desktop app asks for confirmation before starting the download.
 

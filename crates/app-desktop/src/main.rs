@@ -1,7 +1,7 @@
 use app_desktop::view_model::{
-    eta_seconds, graph_push, segment_fraction, t, AddForm, AddOrigin, AddValidation, AppSettings,
-    Category, DownloadListModel, FirstRun, NotificationPolicy, SetupStep, SortColumn, SortOrder,
-    UiNotification,
+    eta_seconds, graph_push, remap_selected_row, segment_fraction, t, AddForm, AddValidation,
+    AppSettings, Category, DownloadListModel, FirstRun, NotificationPolicy, SetupStep, SortColumn,
+    SortOrder, UiNotification,
 };
 use core_api::{
     AddRequest, Command, Engine, EngineConfig, Event, EventKind, Query, Reply, TaskInfo,
@@ -16,7 +16,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    table::{Column, ColumnSort, DataTable, TableDelegate, TableSelection, TableState},
+    table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState},
     v_flex, ActiveTheme as _, Disableable as _, Sizable as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -70,8 +70,31 @@ impl DownloadTable {
         Self { model, visible }
     }
 
-    fn refresh(&mut self) {
-        self.visible = self.model.visible_ids();
+    /// Preserve the selected task, not its position, when the table's ordering changes.
+    fn update_rows(
+        table: &mut TableState<Self>,
+        cx: &mut Context<TableState<Self>>,
+        update: impl FnOnce(&mut DownloadListModel),
+    ) {
+        let before = table.selection();
+        let old_row = match before {
+            TableSelection::Row(row) | TableSelection::Cell(row, _) => Some(row),
+            _ => None,
+        };
+        let delegate = table.delegate_mut();
+        let selected = old_row.and_then(|row| delegate.visible.get(row)).copied();
+        update(&mut delegate.model);
+        delegate.visible = delegate.model.visible_ids();
+        let after = match (before, remap_selected_row(selected, &delegate.visible)) {
+            (TableSelection::Row(_), Some(row)) => TableSelection::Row(row),
+            (TableSelection::Cell(_, col), Some(row)) => TableSelection::Cell(row, col),
+            (TableSelection::Row(_) | TableSelection::Cell(_, _), None) => TableSelection::None,
+            _ => before,
+        };
+        if after != before {
+            table.set_selection(after, cx);
+        }
+        cx.notify();
     }
 
     fn label(&self, row: usize, col: usize) -> String {
@@ -95,14 +118,15 @@ impl DownloadTable {
                 .and_then(|size| eta_seconds(size, task.done, self.model.speed(id)))
                 .map(format_duration)
                 .unwrap_or_else(|| "—".into()),
-            _ => task.created_at.to_string(),
+            5 => task.created_at.to_string(),
+            _ => t(task.state.as_str()).into(),
         }
     }
 }
 
 impl TableDelegate for DownloadTable {
     fn columns_count(&self, _: &App) -> usize {
-        6
+        7
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -128,10 +152,11 @@ impl TableDelegate for DownloadTable {
                 .width(px(94.))
                 .text_right()
                 .sortable(),
-            _ => Column::new("added", t("added"))
+            5 => Column::new("added", t("added"))
                 .width(px(145.))
                 .text_right()
                 .sortable(),
+            _ => Column::new("status", t("status")).width(px(118.)),
         }
     }
 
@@ -150,7 +175,7 @@ impl TableDelegate for DownloadTable {
             4 => SortColumn::Eta,
             _ => SortColumn::Added,
         };
-        self.model.sort = match sort {
+        let sort = match sort {
             ColumnSort::Default => None,
             ColumnSort::Ascending => Some(SortOrder {
                 column,
@@ -161,8 +186,12 @@ impl TableDelegate for DownloadTable {
                 ascending: false,
             }),
         };
-        self.refresh();
-        cx.notify();
+        let table = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = table.update(cx, |table, cx| {
+                Self::update_rows(table, cx, |model| model.sort = sort);
+            });
+        });
     }
 
     fn render_tr(
@@ -244,8 +273,10 @@ struct AppView {
     probe_generation: u64,
     show_add_warning: bool,
     add_error: Option<String>,
+    task_action_error: Option<String>,
     detail_tab: DetailTab,
     detail_expanded: bool,
+    detail_task: Option<TaskId>,
     segments: Vec<core_api::SegmentInfo>,
     samples: VecDeque<u64>,
     logs: VecDeque<String>,
@@ -378,8 +409,10 @@ impl AppView {
             probe_generation: 0,
             show_add_warning: false,
             add_error: None,
+            task_action_error: None,
             detail_tab: DetailTab::Segments,
             detail_expanded: true,
+            detail_task: None,
             segments: Vec::new(),
             samples: VecDeque::new(),
             logs: VecDeque::new(),
@@ -424,29 +457,7 @@ impl AppView {
                         form.extension_cookie = request.cookie;
                         form.extension_referer = request.referer;
                         form.extension_source = request.page_url;
-                        this.add_form = form;
-                        this.set_input_value(this.add_url.clone(), request.url, cx);
-                        this.set_input_value(
-                            this.add_filename.clone(),
-                            this.add_form.filename.clone(),
-                            cx,
-                        );
-                        this.set_input_value(
-                            this.add_folder.clone(),
-                            this.add_form.folder.clone(),
-                            cx,
-                        );
-                        this.set_input_value(
-                            this.add_connections.clone(),
-                            this.add_form.connections.clone(),
-                            cx,
-                        );
-                        this.video_info = None;
-                        this.selected_video_format = None;
-                        this.add_error = None;
-                        this.show_add_warning = false;
-                        this.screen = Screen::Add;
-                        cx.notify();
+                        this.open_add_draft(form, None, cx);
                     });
                 }
             })
@@ -483,21 +494,13 @@ impl AppView {
                 while let Some(url) = clipboard_events.recv().await {
                     let Some(entity) = weak.upgrade() else { break };
                     entity.update(cx, |this, cx| {
-                        let folder = this.settings.download_folder.clone();
-                        let connections = this.settings.connections.to_string();
-                        this.add_form = AddForm {
-                            url: url.clone(),
-                            folder: folder.clone(),
-                            connections: connections.clone(),
+                        let form = AddForm {
+                            url,
+                            folder: this.settings.download_folder.clone(),
+                            connections: this.settings.connections.to_string(),
                             ..Default::default()
                         };
-                        this.set_input_value(this.add_url.clone(), url, cx);
-                        this.set_input_value(this.add_folder.clone(), folder, cx);
-                        this.set_input_value(this.add_connections.clone(), connections, cx);
-                        this.add_error = Some(t("clipboard_review").into());
-                        this.show_add_warning = false;
-                        this.screen = Screen::Add;
-                        cx.notify();
+                        this.open_add_draft(form, Some(t("clipboard_review").into()), cx);
                     });
                 }
             })
@@ -513,7 +516,7 @@ impl AppView {
                         let entity_id = cx.entity().entity_id();
                         match action {
                             TrayAction::Show => {
-                                this.screen = Screen::Downloads;
+                                this.switch_screen(Screen::Downloads, cx);
                                 cx.activate(true);
                                 let _ = cx.with_window(entity_id, |window, _| {
                                     window.resize(size(px(1240.), px(820.)));
@@ -521,7 +524,7 @@ impl AppView {
                                 });
                             }
                             TrayAction::Mini => {
-                                this.screen = Screen::Mini;
+                                this.switch_screen(Screen::Mini, cx);
                                 cx.activate(true);
                                 let _ = cx.with_window(entity_id, |window, _| {
                                     window.resize(size(px(370.), px(180.)));
@@ -543,13 +546,24 @@ impl AppView {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
                 table.update(cx, |table, cx| {
-                    table.delegate_mut().model.filter = query;
-                    table.delegate_mut().refresh();
-                    cx.notify();
+                    DownloadTable::update_rows(table, cx, |model| model.filter = query);
                 });
             }
         });
         self._subscriptions.push(search_subscription);
+
+        let table = self.table.clone();
+        let selection_subscription = cx.subscribe(&table, |this, _, event: &TableEvent, cx| {
+            if matches!(
+                event,
+                TableEvent::SelectRow(_)
+                    | TableEvent::SelectCell(_, _)
+                    | TableEvent::ClearSelection
+            ) {
+                this.refresh_selected_detail(cx);
+            }
+        });
+        self._subscriptions.push(selection_subscription);
 
         let form_fields = [
             (self.add_url.clone(), 0_u8),
@@ -566,11 +580,9 @@ impl AppView {
                 this.show_add_warning = false;
                 match field {
                     0 => {
-                        this.add_form.url = value;
-                        this.add_form.size = None;
-                        this.add_form.resume_supported = None;
-                        this.add_form.probed_private_target = false;
-                        this.probe_generation = this.probe_generation.wrapping_add(1);
+                        if this.add_form.replace_url(value) {
+                            this.reset_link_inspection();
+                        }
                     }
                     1 => this.add_form.filename = value,
                     2 => this.add_form.folder = value,
@@ -602,12 +614,10 @@ impl AppView {
         }
         match &event.kind {
             EventKind::Progress { id, rate, .. } => {
-                graph_push(&mut self.samples, rate.max(0.0) as u64, 120);
-                if self.selected_id(cx) == Some(*id) {
-                    if let Ok(Reply::Segments { segments }) = self.engine.send(Command::Query {
-                        query: Query::Segments { id: *id },
-                    }) {
-                        self.segments = segments;
+                if self.detail_task == Some(*id) {
+                    graph_push(&mut self.samples, rate.max(0.0) as u64, 120);
+                    if self.detail_expanded && self.detail_tab == DetailTab::Segments {
+                        self.refresh_segments(*id);
                     }
                 }
             }
@@ -620,9 +630,7 @@ impl AppView {
             _ => {}
         }
         self.table.update(cx, |table, cx| {
-            table.delegate_mut().model.apply_event(&event);
-            table.delegate_mut().refresh();
-            cx.notify();
+            DownloadTable::update_rows(table, cx, |model| model.apply_event(&event));
         });
         cx.notify();
     }
@@ -636,39 +644,76 @@ impl AppView {
         table.delegate().visible.get(row).copied()
     }
 
+    fn refresh_segments(&mut self, id: TaskId) {
+        if let Ok(Reply::Segments { segments }) = self.engine.send(Command::Query {
+            query: Query::Segments { id },
+        }) {
+            self.segments = segments;
+        }
+    }
+
+    fn refresh_selected_detail(&mut self, cx: &mut Context<Self>) {
+        let selected = self.selected_id(cx);
+        if self.detail_task != selected {
+            self.detail_task = selected;
+            self.samples.clear();
+            self.segments.clear();
+            if let Some(id) = selected {
+                self.refresh_segments(id);
+            }
+        }
+        cx.notify();
+    }
+
     fn switch_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
-        if screen != Screen::Add && self.add_form.origin == AddOrigin::BrowserExtension {
-            self.add_form.extension_headers.clear();
-            self.add_form.extension_cookie = None;
-            self.add_form.extension_referer = None;
-            self.add_form.extension_source = None;
-            self.add_form.origin = AddOrigin::Manual;
+        if screen == Screen::Add {
+            let form = AddForm {
+                folder: self.settings.download_folder.clone(),
+                connections: self.settings.connections.to_string(),
+                ..Default::default()
+            };
+            self.open_add_draft(form, None, cx);
+            return;
+        }
+        if self.screen == Screen::Add {
+            self.add_form.clear_extension_context();
+            self.reset_link_inspection();
         }
         self.screen = screen;
         if screen == Screen::Torrents {
             self.refresh_torrents();
         }
-        if screen == Screen::Add {
-            self.show_add_warning = false;
-            self.add_error = None;
-            self.add_form = AddForm {
-                folder: self.settings.download_folder.clone(),
-                connections: self.settings.connections.to_string(),
-                ..Default::default()
-            };
-            self.set_input_value(self.add_url.clone(), String::new(), cx);
-            self.set_input_value(self.add_filename.clone(), String::new(), cx);
-            self.set_input_value(
-                self.add_folder.clone(),
-                self.settings.download_folder.clone(),
-                cx,
-            );
-            self.set_input_value(
-                self.add_connections.clone(),
-                self.settings.connections.to_string(),
-                cx,
-            );
-        }
+        cx.notify();
+    }
+
+    fn reset_link_inspection(&mut self) {
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.video_info = None;
+        self.selected_video_format = None;
+        self.selected_video_has_audio = false;
+        self.selected_video_playlist = None;
+        self.video_subtitles = false;
+    }
+
+    fn open_add_draft(&mut self, form: AddForm, note: Option<String>, cx: &mut Context<Self>) {
+        self.reset_link_inspection();
+        self.show_add_warning = false;
+        self.screen = Screen::Add;
+        self.add_form = form;
+        self.set_input_value(self.add_url.clone(), self.add_form.url.clone(), cx);
+        self.set_input_value(
+            self.add_filename.clone(),
+            self.add_form.filename.clone(),
+            cx,
+        );
+        self.set_input_value(self.add_folder.clone(), self.add_form.folder.clone(), cx);
+        self.set_input_value(
+            self.add_connections.clone(),
+            self.add_form.connections.clone(),
+            cx,
+        );
+        self.set_input_value(self.add_subtitle_languages.clone(), String::new(), cx);
+        self.add_error = note;
         cx.notify();
     }
 
@@ -774,12 +819,13 @@ impl AppView {
                 include_automatic_subtitles: self.video_subtitles,
                 subtitle_languages,
             };
-            self.video_download_active = true;
             if let Err(error) = std::fs::create_dir_all(&folder) {
                 self.add_error = Some(format!("{} {error}", t("folder_create_failed")));
                 cx.notify();
                 return;
             }
+            self.video_download_active = true;
+            let generation = self.probe_generation;
             let runtime = self._runtime.clone();
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
@@ -808,20 +854,11 @@ impl AppView {
                     .await;
                 if let Some(entity) = weak.upgrade() {
                     entity.update(cx, |this, cx| {
-                        match result {
-                            Ok(Ok(())) => {
-                                this.screen = Screen::Downloads;
-                                this.video_download_active = false;
-                                this.video_info = None;
-                                this.selected_video_format = None;
-                                this.selected_video_has_audio = false;
-                                this.selected_video_playlist = None;
-                                this.video_subtitles = false;
-                                this.add_error = None;
-                            }
-                            _ => {
-                                this.video_download_active = false;
-                                this.add_error = Some(t("video_download_failed").into());
+                        this.video_download_active = false;
+                        if this.screen == Screen::Add && this.probe_generation == generation {
+                            match result {
+                                Ok(Ok(())) => this.switch_screen(Screen::Downloads, cx),
+                                _ => this.add_error = Some(t("video_download_failed").into()),
                             }
                         }
                         cx.notify();
@@ -866,13 +903,7 @@ impl AppView {
                 } else {
                     self.settings.download_folder = self.add_form.folder.clone();
                     let _ = self.settings.save(&mut self.settings_store);
-                    self.screen = Screen::Downloads;
-                    self.show_add_warning = false;
-                    self.add_form.origin = AddOrigin::Manual;
-                    self.add_form.extension_headers.clear();
-                    self.add_form.extension_cookie = None;
-                    self.add_form.extension_referer = None;
-                    self.add_form.extension_source = None;
+                    self.switch_screen(Screen::Downloads, cx);
                 }
             }
         }
@@ -880,6 +911,9 @@ impl AppView {
     }
 
     fn submit_media_manifest(&mut self, cx: &mut Context<Self>) {
+        if self.video_download_active {
+            return;
+        }
         let url = self.add_url.read(cx).value().to_string().trim().to_owned();
         self.add_form.url = url.clone();
         self.add_form.filename = self.add_filename.read(cx).value().to_string();
@@ -937,6 +971,7 @@ impl AppView {
         let output = folder.join(filename);
         let runtime = self._runtime.clone();
         let weak = cx.entity().downgrade();
+        let generation = self.probe_generation;
         self.video_download_active = true;
         cx.spawn(async move |_, cx| {
             let result = runtime
@@ -966,13 +1001,11 @@ impl AppView {
             if let Some(entity) = weak.upgrade() {
                 entity.update(cx, |this, cx| {
                     this.video_download_active = false;
-                    match result {
-                        Ok(Ok(())) => {
-                            this.screen = Screen::Downloads;
-                            this.add_error = None;
-                            this.show_add_warning = false;
+                    if this.screen == Screen::Add && this.probe_generation == generation {
+                        match result {
+                            Ok(Ok(())) => this.switch_screen(Screen::Downloads, cx),
+                            _ => this.add_error = Some(t("media_manifest_failed").into()),
                         }
-                        _ => this.add_error = Some(t("media_manifest_failed").into()),
                     }
                     cx.notify();
                 });
@@ -1019,7 +1052,10 @@ impl AppView {
                 .await;
             if let Some(entity) = weak.upgrade() {
                 entity.update(cx, |this, cx| {
-                    if this.probe_generation != generation || this.add_form.url.trim() != url {
+                    if this.screen != Screen::Add
+                        || this.probe_generation != generation
+                        || this.add_form.url.trim() != url
+                    {
                         return;
                     }
                     match result {
@@ -1052,11 +1088,9 @@ impl AppView {
             return;
         }
         self.add_form.url = url.clone();
-        self.video_info = None;
-        self.selected_video_format = None;
-        self.selected_video_has_audio = false;
-        self.selected_video_playlist = None;
-        self.video_subtitles = false;
+        self.reset_link_inspection();
+        let generation = self.probe_generation;
+        let probe_url = url.clone();
         self.add_error = Some(t("video_extracting").into());
         let runtime = self._runtime.clone();
         let weak = cx.entity().downgrade();
@@ -1072,13 +1106,19 @@ impl AppView {
                         manager.update_deno().await.map_err(|_| ())?;
                     }
                     YtDlp::new(&manager, &helper)
-                        .extract_update_retry(&url, || async { manager.update_ytdlp().await })
+                        .extract_update_retry(&probe_url, || async { manager.update_ytdlp().await })
                         .await
                         .map_err(|_| ())
                 })
                 .await;
             if let Some(entity) = weak.upgrade() {
                 entity.update(cx, |this, cx| {
+                    if this.screen != Screen::Add
+                        || this.probe_generation != generation
+                        || this.add_form.url.trim() != url
+                    {
+                        return;
+                    }
                     match result {
                         Ok(Ok(info)) => {
                             let selected = info
@@ -1244,8 +1284,37 @@ impl AppView {
     }
 
     fn run_task_action(&mut self, command: Command, cx: &mut Context<Self>) {
-        if let Err(error) = self.engine.send(command) {
-            self.add_error = Some(error.to_string());
+        self.task_action_error = self
+            .engine
+            .send(command)
+            .err()
+            .map(|error| error.to_string());
+        cx.notify();
+    }
+
+    fn reveal_download(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self
+            .selected_id(cx)
+            .and_then(|id| self.table.read(cx).delegate().model.row(id))
+        else {
+            return;
+        };
+        let folder = PathBuf::from(&task.dest_dir);
+        let file = task
+            .filename
+            .as_deref()
+            .filter(|_| task.state == TaskState::Completed)
+            .map(std::path::Path::new)
+            .filter(|name| name.file_name() == Some(name.as_os_str()))
+            .map(|name| folder.join(name))
+            .filter(|path| path.is_file());
+        let target = file.as_deref().unwrap_or(&folder);
+        if target.exists() {
+            // Reveal in the file manager; never execute/open an arbitrary downloaded file.
+            cx.reveal_path(target);
+            self.task_action_error = None;
+        } else {
+            self.task_action_error = Some(t("download_location_missing").into());
         }
         cx.notify();
     }
@@ -1294,8 +1363,6 @@ impl AppView {
             (Category::Active, t("active"), counts.active),
             (Category::Queued, t("queued"), counts.queued),
             (Category::Finished, t("finished"), counts.finished),
-            (Category::Torrents, t("torrents"), 0),
-            (Category::Video, t("video"), 0),
         ];
         v_flex()
             .w(px(190.))
@@ -1315,18 +1382,29 @@ impl AppView {
                     .when(active, |button| button.primary())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.table.update(cx, |table, cx| {
-                            table.delegate_mut().model.category = category;
-                            table.delegate_mut().refresh();
-                            cx.notify();
+                            DownloadTable::update_rows(table, cx, |model| {
+                                model.category = category
+                            });
                         });
                         cx.notify();
                     }))
             }))
+            .child(
+                Button::new("sidebar-torrents")
+                    .ghost()
+                    .w_full()
+                    .justify_start()
+                    .label(t("torrents"))
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.switch_screen(Screen::Torrents, cx)),
+                    ),
+            )
     }
 
     fn render_downloads(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected_id(cx);
         let detail = selected.and_then(|id| self.table.read(cx).delegate().model.row(id).cloned());
+        let state = detail.as_ref().map(|task| task.state);
         let table = DataTable::new(&self.table).stripe(true);
         let filter = Input::new(&self.search)
             .small()
@@ -1344,6 +1422,10 @@ impl AppView {
                 Button::new("pause-task")
                     .ghost()
                     .label(t("pause"))
+                    .disabled(!matches!(
+                        state,
+                        Some(TaskState::Queued | TaskState::Running)
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(id) = this.selected_id(cx) {
                             this.run_task_action(Command::Pause { id }, cx);
@@ -1354,6 +1436,10 @@ impl AppView {
                 Button::new("resume-task")
                     .ghost()
                     .label(t("resume"))
+                    .disabled(!matches!(
+                        state,
+                        Some(TaskState::Paused | TaskState::Failed)
+                    ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(id) = this.selected_id(cx) {
                             this.run_task_action(Command::Resume { id, url: None }, cx);
@@ -1361,9 +1447,31 @@ impl AppView {
                     })),
             )
             .child(
+                Button::new("reveal-download")
+                    .ghost()
+                    .label(t("reveal_download"))
+                    .disabled(selected.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.reveal_download(cx))),
+            )
+            .child(
+                Button::new("download-details")
+                    .ghost()
+                    .label(t("details"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.detail_expanded = !this.detail_expanded;
+                        if this.detail_expanded {
+                            if let Some(id) = this.selected_id(cx) {
+                                this.refresh_segments(id);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
                 Button::new("remove-task")
                     .ghost()
-                    .label(t("delete"))
+                    .label(t("remove_from_queue"))
+                    .disabled(selected.is_none())
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(id) = this.selected_id(cx) {
                             this.run_task_action(
@@ -1386,6 +1494,15 @@ impl AppView {
             .min_w_0()
             .h_full()
             .child(toolbar)
+            .when_some(self.task_action_error.clone(), |view, error| {
+                view.child(
+                    div()
+                        .px_3()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
             .child(div().flex_1().min_h_0().child(table))
             .child(detail_panel)
     }
@@ -1488,6 +1605,11 @@ impl AppView {
                             .when(active, |button| button.primary())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.detail_tab = detail_tab;
+                                if detail_tab == DetailTab::Segments {
+                                    if let Some(id) = this.selected_id(cx) {
+                                        this.refresh_segments(id);
+                                    }
+                                }
                                 cx.notify();
                             }))
                     }))
